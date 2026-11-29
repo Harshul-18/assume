@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: ASSUME Developers
 #
-# SPDX-License-Identifier: AGPL-3.0-or-later
+# SPDX-License-Identifier: MIT
 
 import logging
 from datetime import datetime, timedelta
@@ -17,13 +17,11 @@ from assume.common.base import (
     MinMaxStrategy,
     SupportsMinMax,
     SupportsMinMaxCharge,
-    is_off_policy,
 )
 from assume.common.fast_pandas import FastSeries
 from assume.common.market_objects import MarketConfig, Orderbook, Product
 from assume.common.utils import min_max_scale
 from assume.reinforcement_learning.algorithms import actor_architecture_aliases
-from assume.reinforcement_learning.learning_utils import NormalActionNoise
 from assume.reinforcement_learning.neural_network_architecture import (
     ActorPPO,
     LSTMActorPPO,
@@ -37,10 +35,14 @@ class TorchLearningStrategy(LearningStrategy):
     A strategy to enable machine learning with pytorch.
     """
 
+    # Only algorithms with exploration noise turn this on
+    collect_initial_experience_mode: bool = False
+
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
 
         self.unit_id = kwargs["unit_id"]
+        self.is_prepared = False
 
         # defines bounds of actions space
         self.min_bid_price = self.learning_config.min_bid_price
@@ -94,21 +96,6 @@ class TorchLearningStrategy(LearningStrategy):
         self.exploration_noise_std = self.learning_config.exploration_noise_std
 
         if self.learning_mode or self.evaluation_mode:
-            # Keeping initial random exploration only for off-policy methods.
-            self.collect_initial_experience_mode = is_off_policy(
-                self.learning_config.algorithm
-            )
-
-            if is_off_policy(self.learning_config.algorithm):
-                self.action_noise = NormalActionNoise(
-                    mu=0.0,
-                    sigma=self.learning_config.off_policy.noise_sigma,
-                    action_dimension=self.act_dim,
-                    scale=self.learning_config.off_policy.noise_scale,
-                    dt=self.learning_config.off_policy.noise_dt,
-                )
-            # For on-policy algorithms, no action noise needed - variable remains undefined
-
             self.learning_role.register_strategy(self)
 
         # actor policies are only loaded here from file if learning mode is off (otherwise handled by learning_role)
@@ -247,6 +234,7 @@ class TorchLearningStrategy(LearningStrategy):
             lower_scaling_factor_price,
             upper_scaling_factor_price,
         )
+        self.is_prepared = True
 
     def create_observation(
         self, unit: BaseUnit, market_id: str, start: datetime, end: datetime
@@ -278,9 +266,7 @@ class TorchLearningStrategy(LearningStrategy):
         """
 
         # ensure scaled observations are prepared
-        if not hasattr(self, "scaled_res_load_obs") or not hasattr(
-            self, "scaled_prices_obs"
-        ):
+        if not self.is_prepared:
             self.prepare_observations(unit, market_id)
 
         # =============================================================================
@@ -368,12 +354,15 @@ class TorchLearningStrategy(LearningStrategy):
             Actions that include bid price and direction.
         torch.Tensor
             Noise component which is already added to actions for exploration, if applicable.
+        dict | None
+            Extra per-action data to cache (e.g. PPO/MAPPO's value estimate
+            and log-prob), or None if the algorithm has nothing extra to cache.
 
         Notes
         -----
         In learning mode, actions incorporate noise for exploration. Initial exploration relies
         solely on noise to cover the action space broadly.
-        For PPO, we also store log_prob and value estimates for later use.
+        For PPO, `extra_data` carries the log_prob and value estimate for later use.
         """
         if self.learning_mode or self.evaluation_mode:
             return self.learning_role.rl_algorithm.get_action(self, next_observation)
@@ -387,7 +376,7 @@ class TorchLearningStrategy(LearningStrategy):
             else:
                 action = self.actor(actor_input)
         noise = th.zeros_like(action, dtype=self.float_type)
-        return action, noise
+        return action, noise, None
 
 
 class EnergyLearningStrategy(TorchLearningStrategy, MinMaxStrategy):
@@ -452,9 +441,11 @@ class EnergyLearningStrategy(TorchLearningStrategy, MinMaxStrategy):
     order_types : list[str]
         Types of market orders supported by the strategy. Defaults to ["SB"].
     action_noise : NormalActionNoise
-        Noise model added to actions during learning to encourage exploration. Defaults to None.
+        Noise model added to actions during learning to encourage exploration. Only set by
+        algorithms that use exploration noise.
     collect_initial_experience_mode : bool
-        Whether the agent is collecting initial experience through exploration. Defaults to True.
+        Whether the agent is collecting initial experience through exploration. Only enabled by
+        algorithms that use exploration noise. Defaults to False.
 
     Args
     ----
@@ -536,7 +527,7 @@ class EnergyLearningStrategy(TorchLearningStrategy, MinMaxStrategy):
         # =============================================================================
         # 2. Get the Actions, based on the observations
         # =============================================================================
-        actions, noise = self.get_actions(next_observation)
+        actions, noise, extra_data = self.get_actions(next_observation)
 
         # =============================================================================
         # 3. Transform Actions into bids
@@ -576,7 +567,9 @@ class EnergyLearningStrategy(TorchLearningStrategy, MinMaxStrategy):
         ]
 
         if self.learning_mode:
-            self.learning_role.add_actions_to_cache(self.unit_id, start, actions, noise)
+            self.learning_role.add_actions_to_cache(
+                self.unit_id, start, actions, noise, extra_data
+            )
 
         return bids
 
@@ -593,6 +586,8 @@ class EnergyLearningStrategy(TorchLearningStrategy, MinMaxStrategy):
         -------
         tuple of torch.Tensor
             A tuple containing: Actions to be taken (with or without noise). The noise component (if any), useful for diagnostics.
+        dict | None
+            Extra per-action data to cache, passed through unchanged from the parent implementation.
 
         Notes
         -----
@@ -600,12 +595,10 @@ class EnergyLearningStrategy(TorchLearningStrategy, MinMaxStrategy):
         """
 
         # Get the base action and associated noise from the parent implementation
-        curr_action, noise = super().get_actions(next_observation)
+        curr_action, noise, extra_data = super().get_actions(next_observation)
 
         if self.learning_mode and not self.evaluation_mode:
-            if self.collect_initial_experience_mode and is_off_policy(
-                self.learning_config.algorithm
-            ):
+            if self.collect_initial_experience_mode:
                 # Assumes last dimension of the observation corresponds to marginal cost
                 marginal_cost = next_observation[
                     -1
@@ -613,7 +606,7 @@ class EnergyLearningStrategy(TorchLearningStrategy, MinMaxStrategy):
                 # Add marginal cost to the action directly for initial random exploration
                 curr_action += marginal_cost
 
-        return curr_action, noise
+        return curr_action, noise, extra_data
 
     def get_individual_observations(
         self, unit: SupportsMinMax, start: datetime, end: datetime
@@ -858,7 +851,7 @@ class EnergyLearningSingleBidStrategy(EnergyLearningStrategy, MinMaxStrategy):
         # =============================================================================
         # 2. Get the Actions, based on the observations
         # =============================================================================
-        actions, noise = self.get_actions(next_observation)
+        actions, noise, extra_data = self.get_actions(next_observation)
 
         # =============================================================================
         # 3. Transform Actions into bids
@@ -880,7 +873,9 @@ class EnergyLearningSingleBidStrategy(EnergyLearningStrategy, MinMaxStrategy):
         ]
 
         if self.learning_mode:
-            self.learning_role.add_actions_to_cache(self.unit_id, start, actions, noise)
+            self.learning_role.add_actions_to_cache(
+                self.unit_id, start, actions, noise, extra_data
+            )
 
         return bids
 
@@ -940,9 +935,11 @@ class StorageEnergyLearningStrategy(TorchLearningStrategy, MinMaxChargeStrategy)
     order_types : list[str]
         Types of market orders used by the strategy. Defaults to ["SB"].
     action_noise : NormalActionNoise
-        Noise model added to actions during learning for exploration. Defaults to None.
+        Noise model added to actions during learning for exploration. Only set by algorithms
+        that use exploration noise.
     collect_initial_experience_mode : bool
-        Whether the agent is in an exploration mode for initial experience. Defaults to True.
+        Whether the agent is in an exploration mode for initial experience. Only enabled by
+        algorithms that use exploration noise. Defaults to False.
 
     Args
     ----
@@ -1044,7 +1041,7 @@ class StorageEnergyLearningStrategy(TorchLearningStrategy, MinMaxChargeStrategy)
         # =============================================================================
         # Get the Actions, based on the observations
         # =============================================================================
-        actions, noise = self.get_actions(next_observation)
+        actions, noise, extra_data = self.get_actions(next_observation)
 
         # =============================================================================
         # 3. Transform Actions into bids
@@ -1090,7 +1087,9 @@ class StorageEnergyLearningStrategy(TorchLearningStrategy, MinMaxChargeStrategy)
             )
 
         if self.learning_mode:
-            self.learning_role.add_actions_to_cache(self.unit_id, start, actions, noise)
+            self.learning_role.add_actions_to_cache(
+                self.unit_id, start, actions, noise, extra_data
+            )
 
         return bids
 
@@ -1237,9 +1236,11 @@ class RenewableEnergyLearningSingleBidStrategy(EnergyLearningSingleBidStrategy):
     order_types : list[str]
         Types of market orders used by the strategy. Defaults to ["SB"].
     action_noise : NormalActionNoise
-        Noise model added to actions during learning for exploration. Defaults to None.
+        Noise model added to actions during learning for exploration. Only set by algorithms
+        that use exploration noise.
     collect_initial_experience_mode : bool
-        Whether the agent is in an exploration mode for initial experience. Defaults to True.
+        Whether the agent is in an exploration mode for initial experience. Only enabled by
+        algorithms that use exploration noise. Defaults to False.
 
     Args
     ----

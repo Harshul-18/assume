@@ -1,28 +1,27 @@
 # SPDX-FileCopyrightText: ASSUME Developers
 #
-# SPDX-License-Identifier: AGPL-3.0-or-later
+# SPDX-License-Identifier: MIT
 
 import logging
 
 import torch as th
 from torch.nn import functional as F
 
-from assume.common.base import LearningStrategy
-from assume.reinforcement_learning.algorithms.base_algorithm import A2CAlgorithm
-from assume.reinforcement_learning.learning_utils import (
-    polyak_update,
-)
+from assume.reinforcement_learning.algorithms.maddpg import DDPG
+from assume.reinforcement_learning.learning_utils import polyak_update
 from assume.reinforcement_learning.neural_network_architecture import CriticTD3
 
 logger = logging.getLogger(__name__)
 
 
-class TD3(A2CAlgorithm):
+class TD3(DDPG):
     """
     Twin Delayed Deep Deterministic Policy Gradients (TD3).
     Addressing Function Approximation Error in Actor-Critic Methods.
     TD3 is a direct successor of DDPG and improves it using three major tricks:
     clipped double Q-Learning, delayed policy update and target policy smoothing.
+    It therefore inherits DDPG's exploration and action selection and only
+    replaces the update step.
 
     Open AI Spinning guide: https://spinningup.openai.com/en/latest/algorithms/td3.html
     Original paper: https://arxiv.org/pdf/1802.09477.pdf
@@ -38,70 +37,11 @@ class TD3(A2CAlgorithm):
     """
 
     def __init__(self, learning_role):
-        """Initialize the TD3 algorithm.
-
-        Sets up the algorithm with gradient counters, clipping parameters,
-        and critic architecture.
-
-        Args:
-            learning_role: Learning role object managing agents and replay buffer.
-                Must have off-policy configuration.
-        """
+        """Initialize the TD3 algorithm."""
         super().__init__(learning_role)
 
-        self.n_updates = 0
-        self.grad_clip_norm = 1.0
-
-        # Define the critic architecture class for TD3
+        # Twin critic for clipped double Q-learning, replacing DDPG's single critic
         self.critic_architecture_class = CriticTD3
-
-    def get_action(
-        self, strategy: "LearningStrategy", obs: th.Tensor
-    ) -> tuple[th.Tensor, th.Tensor]:
-        """Sample an action using the off-policy strategy.
-
-        During learning mode the agent either performs pure-noise initial
-        exploration (first N episodes) or uses its deterministic actor plus
-        Gaussian action noise.  During evaluation mode the actor is used
-        without any noise.
-
-        This default implementation is shared by TD3 and DDPG.  PPO overrides
-        it with its own stochastic Gaussian sampling.
-        """
-        if strategy.learning_mode and not strategy.evaluation_mode:
-            if strategy.collect_initial_experience_mode:
-                # Pure Gaussian noise for initial random exploration
-                noise = th.normal(
-                    mean=0.0,
-                    std=strategy.exploration_noise_std,
-                    size=(strategy.act_dim,),
-                    dtype=strategy.float_type,
-                    device=strategy.device,
-                )
-                return noise, noise
-            # PARAMETER-SHARING
-            # component 7: actor input
-            actor_input = self.prepare_actor_input(strategy.unit_id, obs)
-            action = strategy.actor(actor_input).detach()
-            noise = strategy.action_noise.noise(
-                device=strategy.device, dtype=strategy.float_type
-            )
-            action = th.clamp(
-                action + noise,
-                strategy.actor.min_output,
-                strategy.actor.max_output,
-            )
-            return action, noise
-
-        # Evaluation
-        # PARAMETER-SHARING
-        # component 7: actor input
-        actor_input = self.prepare_actor_input(strategy.unit_id, obs)
-        action = strategy.actor(actor_input).detach()
-        noise = th.zeros(
-            strategy.act_dim, dtype=strategy.float_type, device=strategy.device
-        )
-        return action, noise
 
     def update_policy(self):
         """Update the policy using the Twin Delayed Deep Deterministic Policy Gradients (TD3).
@@ -141,12 +81,12 @@ class TD3(A2CAlgorithm):
         ]
 
         # update noise decay and learning rate
-        updated_noise_decay = self.learning_role.calc_noise_from_progress(
-            self.learning_role.get_progress_remaining()
+        updated_noise_decay = self.calc_noise_from_progress(
+            self.get_progress_remaining()
         )
 
         learning_rate = self.learning_role.calc_lr_from_progress(
-            self.learning_role.get_progress_remaining()
+            self.get_progress_remaining()
         )
 
         # PARAMETER-SHARING
@@ -171,9 +111,7 @@ class TD3(A2CAlgorithm):
         for step in range(self.learning_config.off_policy.gradient_steps):
             self.n_updates += 1
 
-            transitions = self.learning_role.buffer.sample(
-                self.learning_config.batch_size
-            )
+            transitions = self.buffer.sample(self.learning_config.batch_size)
             states, actions, next_states, rewards = (
                 transitions.observations,
                 transitions.actions,
@@ -196,11 +134,17 @@ class TD3(A2CAlgorithm):
                 next_actions = th.stack(
                     [
                         (
-                            strategy.actor_target(self.prepare_actor_input(
-                                strategy.unit_id,
-                                next_states[:, i, :]
-                            )) + noise[:, i, :]
-                        ).clamp(-1, 1)
+                            strategy.actor_target(
+                                self.prepare_actor_input(
+                                    strategy.unit_id,
+                                    next_states[:, i, :],
+                                )
+                            )
+                            + noise[:, i, :]
+                        ).clamp(
+                            strategy.actor_target.min_output,
+                            strategy.actor_target.max_output,
+                        )
                         for i, strategy in enumerate(strategies)
                     ]
                 )
@@ -229,7 +173,6 @@ class TD3(A2CAlgorithm):
 
             # Loop over all agents and accumulate critic loss
             for i, strategy in enumerate(strategies):
-                actor = strategy.actor
                 critic = strategy.critics
                 critic_target = strategy.target_critics
 
@@ -298,7 +241,10 @@ class TD3(A2CAlgorithm):
                 parameters = list(strategy.critics.parameters())
 
                 # Determine clipping statistics
-                max_grad_norm = max(p.grad.norm() for p in parameters)
+                max_grad_norm = max(
+                    (p.grad.norm() for p in parameters if p.grad is not None),
+                    default=th.tensor(0.0, device=self.device),
+                )
 
                 # Perform clipping
                 total_norm = th.nn.utils.clip_grad_norm_(
@@ -365,6 +311,7 @@ class TD3(A2CAlgorithm):
                     # Preserving individual loss logging even when the actor is shared.
                     unit_params[step][strategy.unit_id]["actor_loss"] = actor_loss.item()
                 # Convert per-unit losses into one loss per actor group.
+                # A group of one unit is that unit's loss, matching independent MATD3.
                 actor_losses_by_group = self.aggregate_actor_losses(
                     actor_losses_by_unit
                 )

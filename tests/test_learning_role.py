@@ -1,8 +1,9 @@
 # SPDX-FileCopyrightText: ASSUME Developers
 #
-# SPDX-License-Identifier: AGPL-3.0-or-later
+# SPDX-License-Identifier: MIT
 
 from datetime import datetime
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
@@ -50,6 +51,8 @@ def test_learning_init():
     # test init
     learn = Learning(config["learning_config"], start=start, end=end)
     assert len(learn.rl_strats) == 0
+    assert not hasattr(learn, "critics")
+    assert not hasattr(learn, "target_critics")
 
     # we need to add learning strategies first
     learn.rl_strats["test_id"] = LearningStrategy(**config, learning_role=learn)
@@ -113,6 +116,53 @@ async def learning_role():
 
 
 @pytest.mark.require_learning
+def test_add_actions_accepts_zero_unit_id(learning_role):
+    learning_role, th = learning_role
+    action = th.tensor([0.1])
+    noise = th.tensor([0.0])
+
+    learning_role.add_actions_to_cache(0, start, action, noise)
+
+    assert learning_role.cache["actions"][start][0] == [action]
+    assert learning_role.cache["noises"][start][0] == [noise]
+
+    learning_role.add_actions_to_cache(None, start, action, noise)
+    learning_role.add_actions_to_cache("", start, action, noise)
+
+    assert None not in learning_role.cache["actions"][start]
+    assert "" not in learning_role.cache["actions"][start]
+
+
+@pytest.mark.require_learning
+def test_progress_uses_algorithm_initial_experience(learning_role):
+    learning_role, _ = learning_role
+    learning_role.initialize_policy()
+    learning_role.rl_algorithm.episodes_collecting_initial_experience = 0
+    learning_role.episodes_done = 0
+    learning_role._context = SimpleNamespace(
+        current_timestamp=learning_role.start
+        + (learning_role.end - learning_role.start) / 2
+    )
+
+    progress = learning_role.rl_algorithm.get_progress_remaining()
+
+    assert progress < 1
+
+
+@pytest.mark.require_learning
+def test_off_policy_buffer_is_retained_between_episodes(learning_role):
+    learning_role, _ = learning_role
+    buffer = MagicMock()
+    learning_role.rl_algorithm.buffer = buffer
+    learning_role.rl_algorithm.extract_policy = MagicMock(return_value={})
+
+    inter_episodic_data = learning_role.get_inter_episodic_data()
+
+    assert inter_episodic_data["buffer"] is buffer
+    buffer.reset.assert_not_called()
+
+
+@pytest.mark.require_learning
 async def test_atomic_swap_no_data_loss(learning_role):
     """
     Test that the atomic swap in store_to_buffer_and_update does not lose data
@@ -147,9 +197,9 @@ async def test_atomic_swap_no_data_loss(learning_role):
     # ts2 has no reward yet
 
     # Verify data is in cache before swap
-    assert ts1 in learning_role.all_obs
-    assert ts2 in learning_role.all_obs
-    assert len(learning_role.all_obs) == 2
+    assert ts1 in learning_role.cache["obs"]
+    assert ts2 in learning_role.cache["obs"]
+    assert len(learning_role.cache["obs"]) == 2
 
     # Now call store_to_buffer_and_update (atomic swap happens here)
     # Since we're in evaluation_mode, it won't try to update buffer/policy
@@ -161,8 +211,8 @@ async def test_atomic_swap_no_data_loss(learning_role):
 
     # After swap: ts1 should be processed, ts2 (last timestamp) should be carried over
     # The cache should now only contain ts2's obs/actions/noises (carried over)
-    assert ts2 in learning_role.all_obs, "ts2 should be carried over after swap"
-    assert ts1 not in learning_role.all_obs, (
+    assert ts2 in learning_role.cache["obs"], "ts2 should be carried over after swap"
+    assert ts1 not in learning_role.cache["obs"], (
         "ts1 should have been processed and removed"
     )
 
@@ -179,27 +229,31 @@ async def test_atomic_swap_no_data_loss(learning_role):
     )
 
     # Verify new data is in cache (not lost due to atomic swap)
-    assert ts3 in learning_role.all_obs, "ts3 should be in new cache after swap"
-    assert ts3 in learning_role.all_actions, "ts3 actions should be in new cache"
-    assert ts3 in learning_role.all_rewards, "ts3 rewards should be in new cache"
+    assert ts3 in learning_role.cache["obs"], "ts3 should be in new cache after swap"
+    assert ts3 in learning_role.cache["actions"], "ts3 actions should be in new cache"
+    assert ts3 in learning_role.cache["rewards"], "ts3 rewards should be in new cache"
 
     # Verify ts2 carried-over data is still there
-    assert ts2 in learning_role.all_obs, "ts2 should still be carried over"
-    assert ts2 in learning_role.all_actions, "ts2 actions should still be carried over"
-    assert ts2 in learning_role.all_rewards, "ts2 rewards should still be carried over"
+    assert ts2 in learning_role.cache["obs"], "ts2 should still be carried over"
+    assert ts2 in learning_role.cache["actions"], (
+        "ts2 actions should still be carried over"
+    )
+    assert ts2 in learning_role.cache["rewards"], (
+        "ts2 rewards should still be carried over"
+    )
 
     # Verify the actual data content
-    assert len(learning_role.all_obs[ts3]["unit_1"]) == 1
-    assert th.equal(learning_role.all_obs[ts3]["unit_1"][0], obs_ts3)
-    assert len(learning_role.all_actions[ts3]["unit_1"]) == 1
-    assert th.equal(learning_role.all_actions[ts3]["unit_1"][0], action_ts3)
+    assert len(learning_role.cache["obs"][ts3]["unit_1"]) == 1
+    assert th.equal(learning_role.cache["obs"][ts3]["unit_1"][0], obs_ts3)
+    assert len(learning_role.cache["actions"][ts3]["unit_1"]) == 1
+    assert th.equal(learning_role.cache["actions"][ts3]["unit_1"][0], action_ts3)
 
     # all timesteps are complete now, so no carry-over should happen in the next swap
     await learning_role.store_to_buffer_and_update()
-    assert ts2 not in learning_role.all_obs, (
+    assert ts2 not in learning_role.cache["obs"], (
         "ts2 should have been processed in next swap"
     )
-    assert ts3 not in learning_role.all_obs, (
+    assert ts3 not in learning_role.cache["obs"], (
         "ts3 should have been processed in next swap"
     )
 
@@ -241,23 +295,23 @@ async def test_atomic_swap_carries_over_two_incomplete_timesteps(learning_role):
     await learning_role.store_to_buffer_and_update()
 
     # Both incomplete timesteps should remain in cache
-    assert ts3 in learning_role.all_obs, "ts3 should be carried over"
-    assert ts4 in learning_role.all_obs, "ts4 should be carried over"
-    assert ts3 in learning_role.all_actions, "ts3 actions should be carried over"
-    assert ts4 in learning_role.all_actions, "ts4 actions should be carried over"
+    assert ts3 in learning_role.cache["obs"], "ts3 should be carried over"
+    assert ts4 in learning_role.cache["obs"], "ts4 should be carried over"
+    assert ts3 in learning_role.cache["actions"], "ts3 actions should be carried over"
+    assert ts4 in learning_role.cache["actions"], "ts4 actions should be carried over"
 
     # Already complete timesteps should be processed and removed from cache
-    assert ts1 not in learning_role.all_obs, "ts1 should have been processed"
-    assert ts2 not in learning_role.all_obs, "ts2 should have been processed"
+    assert ts1 not in learning_role.cache["obs"], "ts1 should have been processed"
+    assert ts2 not in learning_role.cache["obs"], "ts2 should have been processed"
 
     # Add missing rewards after carry-over and ensure data consistency
     learning_role.add_reward_to_cache("unit_1", ts3, 30.0, regret=0.0, profit=30.0)
     learning_role.add_reward_to_cache("unit_1", ts4, 40.0, regret=0.0, profit=40.0)
 
-    assert ts3 in learning_role.all_obs, (
+    assert ts3 in learning_role.cache["obs"], (
         "ts3 reward should be accepted after carry-over"
     )
-    assert ts4 in learning_role.all_obs, (
+    assert ts4 in learning_role.cache["obs"], (
         "ts4 reward should be accepted after carry-over"
     )
 
@@ -310,26 +364,95 @@ async def test_atomic_swap_concurrent_writes(learning_role):
     )
 
     # Verify concurrent data was NOT lost
-    assert concurrent_data_ts in learning_role.all_obs, (
+    assert concurrent_data_ts in learning_role.cache["obs"], (
         "Concurrent data should be in cache after swap"
     )
-    assert concurrent_data_ts in learning_role.all_actions, (
+    assert concurrent_data_ts in learning_role.cache["actions"], (
         "Concurrent actions should be in cache"
     )
-    assert concurrent_data_ts in learning_role.all_rewards, (
+    assert concurrent_data_ts in learning_role.cache["rewards"], (
         "Concurrent rewards should be in cache"
     )
 
     # Verify that the original data added before swap is cleared (since it should have been processed)
-    assert ts1 not in learning_role.all_obs, (
+    assert ts1 not in learning_role.cache["obs"], (
         "ts1 should have been processed and moved to buffer"
     )
-    assert ts2 not in learning_role.all_obs, (
+    assert ts2 not in learning_role.cache["obs"], (
         "ts2 should have been processed and moved to buffer"
     )
 
     # Verify data content
-    assert len(learning_role.all_obs[concurrent_data_ts]["unit_1"]) == 1
+    assert len(learning_role.cache["obs"][concurrent_data_ts]["unit_1"]) == 1
     assert th.equal(
-        learning_role.all_obs[concurrent_data_ts]["unit_1"][0], concurrent_obs
+        learning_role.cache["obs"][concurrent_data_ts]["unit_1"][0], concurrent_obs
     )
+
+
+def _make_learning_for_eval(early_stopping_steps=2, early_stopping_threshold=0.05):
+    learn = Learning(
+        LearningConfig(
+            train_freq="1h",
+            algorithm="matd3",
+            actor_architecture="mlp",
+            learning_mode=True,
+            evaluation_mode=False,
+            training_episodes=3,
+            episodes_collecting_initial_experience=1,
+            continue_learning=False,
+            trained_policies_save_path="saved",
+            early_stopping_steps=early_stopping_steps,
+            early_stopping_threshold=early_stopping_threshold,
+        ),
+        start=start,
+        end=end,
+    )
+    # avoid touching the disk: we only care about the bookkeeping
+    learn.rl_algorithm = MagicMock()
+    return learn
+
+
+@pytest.mark.require_learning
+def test_compare_and_save_policies_empty_metrics():
+    learn = _make_learning_for_eval()
+    assert learn.compare_and_save_policies({}) is False
+    learn.rl_algorithm.save_params.assert_not_called()
+
+
+@pytest.mark.require_learning
+def test_compare_and_save_policies_records_all_metrics():
+    learn = _make_learning_for_eval()
+
+    assert learn.compare_and_save_policies({"avg_reward": 1.0, "profit": 5.0}) is False
+    assert learn.compare_and_save_policies({"avg_reward": 2.0, "profit": 3.0}) is False
+
+    # every metric must be recorded, not only the first one
+    assert learn.rl_eval["avg_reward"] == [1.0, 2.0]
+    assert learn.rl_eval["profit"] == [5.0, 3.0]
+    assert learn.max_eval["avg_reward"] == 2.0
+    assert learn.max_eval["profit"] == 5.0
+
+    # only the default (first) metric triggers saving, and only on improvement
+    saved_dirs = [
+        c.kwargs["directory"] for c in learn.rl_algorithm.save_params.call_args_list
+    ]
+    assert saved_dirs == ["saved/avg_reward_eval_policies"] * 2
+
+
+@pytest.mark.require_learning
+def test_compare_and_save_policies_early_stopping_still_records_other_metrics():
+    learn = _make_learning_for_eval(early_stopping_steps=2)
+
+    assert learn.compare_and_save_policies({"avg_reward": 10.0, "profit": 1.0}) is False
+    # second identical evaluation: no improvement within the threshold -> stop
+    assert learn.compare_and_save_policies({"avg_reward": 10.0, "profit": 2.0}) is False
+    # avg_rewards needs early_stopping_steps entries before it can decide
+    assert learn.compare_and_save_policies({"avg_reward": 10.0, "profit": 3.0}) is True
+
+    # the later metric of the terminating call was still recorded
+    assert learn.rl_eval["profit"] == [1.0, 2.0, 3.0]
+    assert learn.rl_eval["avg_reward"] == [10.0, 10.0, 10.0]
+    saved_dirs = [
+        c.kwargs["directory"] for c in learn.rl_algorithm.save_params.call_args_list
+    ]
+    assert saved_dirs[-1] == "saved/last_policies"

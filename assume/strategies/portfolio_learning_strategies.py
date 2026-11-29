@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: ASSUME Developers
 #
-# SPDX-License-Identifier: AGPL-3.0-or-later
+# SPDX-License-Identifier: MIT
 
 from datetime import datetime
 from itertools import groupby
@@ -11,8 +11,8 @@ import torch as th
 
 from assume.common.fast_pandas import FastSeries
 from assume.common.market_objects import MarketConfig, Orderbook, Product
-from assume.common.utils import min_max_rescale, min_max_scale
-from assume.reinforcement_learning.learning_utils import encode_time_features
+from assume.common.utils import min_max_scale
+from assume.reinforcement_learning.learning_utils import encode_hourly_features
 from assume.strategies.learning_strategies import TorchLearningStrategy
 from assume.strategies.portfolio_strategies import UnitOperatorStrategy
 
@@ -66,9 +66,11 @@ class PortfolioLearningStrategy(TorchLearningStrategy, UnitOperatorStrategy):
     actor : torch.nn.Module
         Actor network for determining actions.
     action_noise : NormalActionNoise
-        Noise model added to actions during learning to encourage exploration. Defaults to None.
+        Noise model added to actions during learning to encourage exploration. Only set by
+        algorithms that use exploration noise.
     collect_initial_experience_mode : bool
-        Whether the agent is collecting initial experience through exploration. Defaults to True.
+        Whether the agent is collecting initial experience through exploration. Only enabled by
+        algorithms that use exploration noise. Defaults to False.
 
     Args
     ----
@@ -92,6 +94,7 @@ class PortfolioLearningStrategy(TorchLearningStrategy, UnitOperatorStrategy):
         # Hyperparameters for action and reward
         self.min_markup = kwargs.pop("min_markup", 1)  # min markup on marginal cost
         self.max_markup = kwargs.pop("max_markup", 3)  # max markup on marginal cost
+        self.is_prepared = False
 
         super().__init__(
             foresight=foresight,
@@ -157,18 +160,22 @@ class PortfolioLearningStrategy(TorchLearningStrategy, UnitOperatorStrategy):
 
         ### STEP 2: RESCALE THE AGENT INPUTS AND OUTPUTS ###
 
-        actions, noise = self.get_actions(next_observation)
+        actions, noise, extra_data = self.get_actions(next_observation)
 
-        costs = min_max_rescale(
-            scaled_costs.cpu().numpy(), min_val=0, max_val=self.max_price
+        costs = min_max_scale(
+            scaled_costs.cpu().numpy(),
+            in_min=0,
+            in_max=1,
+            out_min=0,
+            out_max=self.max_price,
         )
 
-        markups = min_max_rescale(
+        markups = min_max_scale(
             actions.cpu().numpy(),
-            self.min_markup,
-            self.max_markup,
-            lower_bound=-1,
-            upper_bound=1,
+            in_min=-1,
+            in_max=1,
+            out_min=self.min_markup,
+            out_max=self.max_markup,
         )
 
         ### STEP 3. BID UNITS ###
@@ -221,12 +228,14 @@ class PortfolioLearningStrategy(TorchLearningStrategy, UnitOperatorStrategy):
 
         if self.learning_mode:
             self.learning_role.add_actions_to_cache(
-                units_operator.id, start, actions, noise
+                units_operator.id, start, actions, noise, extra_data
             )
 
         return bids
 
-    def get_actions(self, next_observation: th.Tensor) -> tuple[th.Tensor, th.Tensor]:
+    def get_actions(
+        self, next_observation: th.Tensor
+    ) -> tuple[th.Tensor, th.Tensor, dict[str, object] | None]:
         """
         Compute actions based on the current observation.
 
@@ -240,6 +249,8 @@ class PortfolioLearningStrategy(TorchLearningStrategy, UnitOperatorStrategy):
             A tuple containing: Actions to be taken (with or without noise). The noise component (if any), useful for diagnostics.
             The output action is a list of bid prices for flexible generation.
             Output is scaled to the range [-1, 1].
+        dict | None
+            Extra per-action data to cache, passed through unchanged from the parent implementation.
 
         Notes
         -----
@@ -249,7 +260,7 @@ class PortfolioLearningStrategy(TorchLearningStrategy, UnitOperatorStrategy):
         """
 
         # Get the base action and associated noise from the parent implementation
-        curr_action, noise = super().get_actions(next_observation)
+        curr_action, noise, extra_data = super().get_actions(next_observation)
 
         if self.learning_mode and not self.evaluation_mode:
             # Sample actions according to the forecasted residual load
@@ -260,7 +271,7 @@ class PortfolioLearningStrategy(TorchLearningStrategy, UnitOperatorStrategy):
                     curr_action, self.actor.min_output, self.actor.max_output
                 )
 
-        return curr_action, noise
+        return curr_action, noise, extra_data
 
     def prepare_observations(self, units_operator, market_id):
         total_capacity = self.total_capacity(units_operator)
@@ -271,11 +282,11 @@ class PortfolioLearningStrategy(TorchLearningStrategy, UnitOperatorStrategy):
         # marginal cost lower than forecasted price. Indicates the
         # leverage of the portfolio operator on the markets.
         gen_obs = 0
+        price_forecast = units_operator.forecaster.price[market_id]
+        residual_load = units_operator.forecaster.residual_load[market_id]
 
         for u_id, unit in units_operator.units.items():
             unit_gen = FastSeries(index=unit.index, value=0)
-            price_forecast = unit.forecaster.price[market_id]
-            residual_load = unit.forecaster.residual_load[market_id]
 
             for start in price_forecast.index:
                 marginal_cost = unit.calculate_marginal_cost(start, unit.max_power)
@@ -300,6 +311,7 @@ class PortfolioLearningStrategy(TorchLearningStrategy, UnitOperatorStrategy):
 
         # Inframarginal generation forecast
         self.scaled_gen_obs = gen_obs / residual_load
+        self.is_prepared = True
 
     def create_observation(self, units_operator, market_id, start, end):
         """
@@ -330,9 +342,7 @@ class PortfolioLearningStrategy(TorchLearningStrategy, UnitOperatorStrategy):
         """
 
         # ensure scaled observations are prepared
-        if not hasattr(self, "scaled_res_load_obs") or not hasattr(
-            self, "scaled_prices_obs"
-        ):
+        if not self.is_prepared:
             self.prepare_observations(units_operator, market_id)
 
         # --- 1. Forecasted residual load, price and inframarginal capacity (forward-looking) ---
@@ -348,7 +358,7 @@ class PortfolioLearningStrategy(TorchLearningStrategy, UnitOperatorStrategy):
         )
 
         # --- 2. Cyclical encoding for hour of the day ---
-        hour_cos, hour_sin, _, _ = encode_time_features(start)
+        hour_features = encode_hourly_features(start)
 
         # --- 3. Individual observations ---
 
@@ -359,8 +369,7 @@ class PortfolioLearningStrategy(TorchLearningStrategy, UnitOperatorStrategy):
         # concat all observations into one array
         observation = np.concatenate(
             [
-                hour_cos,
-                hour_sin,
+                hour_features,
                 scaled_res_load_forecast,
                 scaled_price_forecast,
                 scaled_gen_forecast,
@@ -429,7 +438,7 @@ class PortfolioLearningStrategy(TorchLearningStrategy, UnitOperatorStrategy):
         cost_bins = np.quantile(flex_cost, q=bins)
 
         # Creates bins of marginal costs
-        scaled_costs = min_max_scale(cost_bins, min_val=0, max_val=self.max_price)
+        scaled_costs = min_max_scale(cost_bins, in_min=0, in_max=self.max_price)
 
         # Calculates the total capacity of units in those bins
         index = np.searchsorted(cost_bins, flex_cost, side="right")
@@ -486,12 +495,12 @@ class PortfolioLearningStrategy(TorchLearningStrategy, UnitOperatorStrategy):
         # Iterate over all orders in the orderbook to calculate order-specific profit.
         for product, product_orders in groupby(orderbook, market_getter):
             start, end, _ = product
+            comp_price = units_operator.forecaster.price[market_id][start]
 
             for order in product_orders:
                 unit_id = order["unit_id"]
                 unit = units_operator.units[unit_id]
 
-                comp_price = unit.forecaster.price[market_id][start]
                 clearing_price = order.get("accepted_price", 0)
                 accepted_volume = order.get("accepted_volume", 0)
 

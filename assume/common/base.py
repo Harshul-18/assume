@@ -1,10 +1,11 @@
 # SPDX-FileCopyrightText: ASSUME Developers
 #
-# SPDX-License-Identifier: AGPL-3.0-or-later
+# SPDX-License-Identifier: MIT
 
 import logging
+import warnings
 from collections import defaultdict
-from dataclasses import dataclass, field
+from dataclasses import InitVar, dataclass, field
 from datetime import datetime, timedelta
 
 import numpy as np
@@ -755,23 +756,6 @@ class BaseStrategy:
         unit.forecaster.update(*args, **kwargs)
 
 
-@dataclass
-class AlgorithmConfig:
-    """
-    Base configuration for algorithm-specific parameters.
-
-    Parameters:
-        batch_size (int): The batch size of experiences sampled from the replay buffer for each training update.
-            Larger batches provide more stable gradients but require more memory. Default is 128.
-        gamma (float): The discount factor for future rewards, ranging from 0 to 1. Default is 0.99.
-        train_freq (str): Defines the frequency at which networks are updated. Default is "24h".
-    """
-
-    batch_size: int = 128
-    gamma: float = 0.99
-    train_freq: str = "24h"
-
-
 # Algorithm category mapping
 ALGORITHM_CATEGORIES = {
     "mappo": "on-policy",
@@ -791,7 +775,7 @@ def is_off_policy(algorithm_name: str) -> bool:
 
 
 @dataclass
-class OffPolicyConfig(AlgorithmConfig):
+class OffPolicyConfig:
     """
     Configuration for off-policy algorithms (MATD3/MADDPG) hyperparameters.
 
@@ -802,8 +786,6 @@ class OffPolicyConfig(AlgorithmConfig):
         episodes_collecting_initial_experience (int): The number of episodes at the start during which random
             actions are chosen instead of using the actor network. Default is 5.
         gradient_steps (int): The number of gradient descent steps performed during each training update. Default is 100.
-        actor_architecture (str): The architecture of the neural networks used for the actors. Options include
-            "mlp" (Multi-Layer Perceptron) and "lstm" (Long Short-Term Memory). Default is "mlp".
         replay_buffer_size (int): The maximum number of transitions stored in the replay buffer. Default is 50000.
         policy_delay (int): The frequency (in gradient steps) at which the actor policy is updated.
             Some algorithms update the critic more frequently than the actor to stabilize training. Default is 2.
@@ -828,7 +810,6 @@ class OffPolicyConfig(AlgorithmConfig):
     noise_dt: int = 1
     noise_scale: int = 1
     noise_sigma: float = 0.1
-    actor_architecture: str = "mlp"
     action_noise_schedule: str | None = None
     policy_delay: int = 2
     tau: float = 0.005
@@ -854,7 +835,7 @@ class OffPolicyConfig(AlgorithmConfig):
 
 
 @dataclass
-class OnPolicyConfig(AlgorithmConfig):
+class OnPolicyConfig:
     """
     Configuration for on-policy algorithms (PPO/MAPPO) hyperparameters.
 
@@ -863,22 +844,35 @@ class OnPolicyConfig(AlgorithmConfig):
 
     Parameters:
         clip_ratio (float): The clipping ratio for the PPO surrogate objective. Default is 0.1.
+        clip_range_vf (float | None): The clipping range for PPO value updates. Disabled by default.
         entropy_coef (float): Coefficient for entropy term in loss. Default is 0.01.
         gae_lambda (float): Lambda parameter for Generalized Advantage Estimation (GAE). Default is 0.95.
         max_grad_norm (float): Maximum gradient norm for clipping. Default is 0.5.
         vf_coef (float): Coefficient for value function term in loss. Default is 0.5.
         n_epochs (int): Number of optimization epochs per rollout. Default is 10.
-        actor_architecture (str): The architecture of the neural networks used for the actors. Options include
-            "mlp" (Multi-Layer Perceptron) and "lstm" (Long Short-Term Memory). Default is "mlp".
+        action_std_init (float): Initial Gaussian standard deviation before tanh squashing.
+            Remains learnable during training. Default is 1.0.
     """
 
     clip_ratio: float = 0.1
+    clip_range_vf: float | None = None
     entropy_coef: float = 0.01
     gae_lambda: float = 0.95
     max_grad_norm: float = 0.5
     vf_coef: float = 0.5
     n_epochs: int = 10
-    actor_architecture: str = "mlp"
+    action_std_init: float = 1.0
+
+    def __post_init__(self):
+        if not np.isfinite(self.action_std_init) or self.action_std_init <= 0:
+            raise ValueError("action_std_init must be finite and greater than zero")
+
+
+class _Unset:
+    """Distinguishing missing legacy arguments from an explicitly supplied None"""
+
+
+_UNSET = _Unset()
 
 
 # PARAMETER-SHARING
@@ -1141,10 +1135,10 @@ class LearningConfig:
             decay is available, which linearly decreases the learning rate over time. Default is None (constant learning rate).
         early_stopping_steps (int | None): The number of validation steps over which the moving average reward
             is calculated for early stopping. If the reward doesn't change by early_stopping_threshold over
-            this many steps, training stops. If None, defaults to training_episodes / validation_episodes_interval + 1.
+            this many steps, training stops. If None, early stopping is disabled. Default is None.
         early_stopping_threshold (float): The minimum improvement in moving average reward required to avoid
             early stopping. If the reward improvement is less than this threshold over early_stopping_steps,
-            training is terminated early. Default is 0.05.
+            training is terminated early. Default is 0.05. Only available if early_stopping_steps is set.
 
         algorithm (str): Specifies which reinforcement learning algorithm to use. Options include "matd3"
             (Multi-Agent Twin Delayed Deep Deterministic Policy Gradient), "maddpg" (Multi-Agent Deep Deterministic Policy Gradient), and "mappo" (Multi-Agent Proximal Policy Optimization). Default is "matd3".
@@ -1152,6 +1146,9 @@ class LearningConfig:
             weight to long-term rewards in decision-making. Default is 0.99.
         actor_architecture (str): The architecture of the neural networks used for the actors. Options include
             "mlp" (Multi-Layer Perceptron) and "lstm" (Long Short-Term Memory). Default is "mlp".
+        critic_hidden_sizes (list[int] | None): Hidden layer widths for the centralized critic.
+            If None, the width is chosen from the number of agents. Default is None.
+        seed (int | None): Seed for rollout sampling. Replay sampling uses the global NumPy stream, which the study-case seed already sets. Copied from the study-case seed when omitted. Default is None.
 
         off_policy (OffPolicyConfig): Nested configuration for off-policy algorithms (MATD3/MADDPG) hyperparameters.
         on_policy (OnPolicyConfig): Nested configuration for on-policy algorithms (PPO/MAPPO) hyperparameters.
@@ -1181,22 +1178,77 @@ class LearningConfig:
     algorithm: str = "matd3"
     gamma: float = 0.99
     actor_architecture: str = "mlp"
+    critic_hidden_sizes: list[int] | None = None
+    seed: int | None = None
 
     # Nested algorithm configurations
-    off_policy: OffPolicyConfig = field(default_factory=OffPolicyConfig)
+    # Keeping the supplied keys until merging the legacy settings
+    off_policy: OffPolicyConfig | dict = field(default_factory=dict)
     on_policy: OnPolicyConfig = field(default_factory=OnPolicyConfig)
 
     # PARAMETER-SHARING
     # component 1: every learning configuration should now contains a parameter-sharing configuration. its defaults preserve the existing independent behavior.
     parameter_sharing: ParameterSharingConfig = field(
-        default_factory = ParameterSharingConfig
+        default_factory=ParameterSharingConfig
     )
 
-    def __post_init__(self):
-        """Calculate defaults that depend on other fields and validate inputs."""
-        # Convert nested dicts to dataclass instances if necessary
+    # Accepting legacy settings during initialization without storing them twice
+    episodes_collecting_initial_experience: InitVar[int | _Unset] = _UNSET
+    gradient_steps: InitVar[int | _Unset] = _UNSET
+    noise_sigma: InitVar[float | _Unset] = _UNSET
+    noise_scale: InitVar[int | _Unset] = _UNSET
+    noise_dt: InitVar[int | _Unset] = _UNSET
+    action_noise_schedule: InitVar[str | None | _Unset] = _UNSET
+    tau: InitVar[float | _Unset] = _UNSET
+    policy_delay: InitVar[int | _Unset] = _UNSET
+    target_policy_noise: InitVar[float | _Unset] = _UNSET
+    target_noise_clip: InitVar[float | _Unset] = _UNSET
+    replay_buffer_size: InitVar[int | _Unset] = _UNSET
+
+    def __post_init__(
+        self,
+        episodes_collecting_initial_experience,
+        gradient_steps,
+        noise_sigma,
+        noise_scale,
+        noise_dt,
+        action_noise_schedule,
+        tau,
+        policy_delay,
+        target_policy_noise,
+        target_noise_clip,
+        replay_buffer_size,
+    ):
+        """Migrating legacy settings and preparing nested configs with their defaults"""
+        legacy_values = {
+            "episodes_collecting_initial_experience": episodes_collecting_initial_experience,
+            "gradient_steps": gradient_steps,
+            "noise_sigma": noise_sigma,
+            "noise_scale": noise_scale,
+            "noise_dt": noise_dt,
+            "action_noise_schedule": action_noise_schedule,
+            "tau": tau,
+            "policy_delay": policy_delay,
+            "target_policy_noise": target_policy_noise,
+            "target_noise_clip": target_noise_clip,
+            "replay_buffer_size": replay_buffer_size,
+        }
+        legacy_values = {
+            key: value for key, value in legacy_values.items() if value is not _UNSET
+        }
+        if legacy_values:
+            warnings.warn(
+                f"The following learning_config fields must now be placed under 'off_policy': {', '.join(sorted(legacy_values))}. Top-level support is deprecated.",
+                DeprecationWarning,
+                stacklevel=3,
+            )
+
         if isinstance(self.off_policy, dict):
-            self.off_policy = OffPolicyConfig(**self.off_policy)
+            # Merging before creating the config so legacy values are also validated
+            self.off_policy = OffPolicyConfig(**(legacy_values | self.off_policy))
+        elif not isinstance(self.off_policy, OffPolicyConfig):
+            raise TypeError("off_policy must be a dict or OffPolicyConfig instance")
+        # Keeping all values from an existing OffPolicyConfig over legacy settings
         if isinstance(self.on_policy, dict):
             self.on_policy = OnPolicyConfig(**self.on_policy)
         # PARAMETER-SHARING
@@ -1206,21 +1258,17 @@ class LearningConfig:
                 **self.parameter_sharing
             )
 
-        for config in [self.off_policy, self.on_policy]:
-            if config:
-                config.batch_size = self.batch_size
-                config.gamma = self.gamma
-                config.train_freq = self.train_freq
-
-        self.off_policy.actor_architecture = self.actor_architecture
-        self.on_policy.actor_architecture = self.actor_architecture
-
-        if self.early_stopping_steps is None:
-            self.early_stopping_steps = int(
-                self.training_episodes / self.validation_episodes_interval + 1
+        if self.off_policy.episodes_collecting_initial_experience < 1:
+            logger.warning(
+                "episodes_collecting_initial_experience need to be at least 1 to sample from buffer, got %s. setting to 1",
+                self.off_policy.episodes_collecting_initial_experience,
             )
+            self.off_policy.episodes_collecting_initial_experience = 1
 
-        # check that gradient_steps is positive (now checked in off_policy config)
+        if self.off_policy.gradient_steps <= 0:
+            raise ValueError(
+                f"gradient_steps need to be positive, got {self.off_policy.gradient_steps}"
+            )
 
 
 class LearningStrategy(BaseStrategy):

@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: ASSUME Developers
 #
-# SPDX-License-Identifier: AGPL-3.0-or-later
+# SPDX-License-Identifier: MIT
 
 import logging
 import warnings
@@ -132,16 +132,24 @@ class ReplayBuffer:
         """
         # copying all to avoid modification
         len_obs = obs.shape[0]
-        self.observations[self.pos : self.pos + len_obs] = obs.copy()
-        self.actions[self.pos : self.pos + len_obs] = actions.copy()
-        self.rewards[self.pos : self.pos + len_obs] = np.squeeze(
-            reward.copy(), axis=-1
-        )  # alsways one reward value per agent and time-step hence squezze
+        if len_obs > self.buffer_size:
+            raise ValueError("Batch size exceeds replay buffer capacity")
 
-        self.pos += len_obs
-        if self.pos + len_obs >= self.buffer_size:
-            self.full = True
-            self.pos = 0
+        rewards = np.squeeze(reward, axis=-1)
+        first = min(len_obs, self.buffer_size - self.pos)
+        remaining = len_obs - first
+
+        self.observations[self.pos : self.pos + first] = obs[:first].copy()
+        self.actions[self.pos : self.pos + first] = actions[:first].copy()
+        self.rewards[self.pos : self.pos + first] = rewards[:first].copy()
+        if remaining:
+            self.observations[:remaining] = obs[first:].copy()
+            self.actions[:remaining] = actions[first:].copy()
+            self.rewards[:remaining] = rewards[first:].copy()
+
+        end = self.pos + len_obs
+        self.full = self.full or end >= self.buffer_size
+        self.pos = end % self.buffer_size
 
     def sample(self, batch_size: int) -> ReplayBufferSamples:
         """Sample a random batch of experiences from the replay buffer.
@@ -169,7 +177,12 @@ class ReplayBuffer:
         )
 
         return ReplayBufferSamples(
-            *tuple(convert_to_tensors(array=x, dtype=self.th_float_type, device=self.device) for x in data)
+            *tuple(
+                convert_to_tensors(
+                    array=x, dtype=self.th_float_type, device=self.device
+                )
+                for x in data
+            )
         )
 
 
@@ -185,6 +198,7 @@ class RolloutBufferSamples(NamedTuple):
         old_log_probs: Log_probability of taking each action.
         advantages: Generalized advantage estimates.
         returns: Expected returns.
+        latent_actions: Gaussian samples before tanh squashing.
     """
 
     observations: th.Tensor  # states/observations the agent saw
@@ -193,6 +207,7 @@ class RolloutBufferSamples(NamedTuple):
     old_log_probs: th.Tensor  # log_probability of taking each action
     advantages: th.Tensor  # generalized advantage estimates
     returns: th.Tensor  # expected returns
+    latent_actions: th.Tensor | None = None
 
 
 class RolloutBuffer:
@@ -212,6 +227,7 @@ class RolloutBuffer:
         n_rl_units: int,
         device: str | th.device,
         float_type: th.dtype,
+        seed: int | None = None,
         gamma: float = 0.99,
         gae_lambda: float = 0.98,
     ):
@@ -233,6 +249,8 @@ class RolloutBuffer:
         self.n_rl_units = n_rl_units
         self.device = device
         self.float_type = float_type
+        self.np_float_type = np.float16 if float_type == th.float16 else np.float32
+        self.rng = np.random.default_rng(seed)
         self.gamma = gamma
         self.gae_lambda = gae_lambda
 
@@ -250,34 +268,63 @@ class RolloutBuffer:
         Clearing the buffer and allocating new storage.
         """
         self.observations = np.zeros(
-            (self.buffer_size, self.n_rl_units, self.obs_dim), dtype=np.float32
+            (self.buffer_size, self.n_rl_units, self.obs_dim),
+            dtype=self.np_float_type,
         )
         self.actions = np.zeros(
-            (self.buffer_size, self.n_rl_units, self.act_dim), dtype=np.float32
+            (self.buffer_size, self.n_rl_units, self.act_dim),
+            dtype=self.np_float_type,
         )
-        self.rewards = np.zeros((self.buffer_size, self.n_rl_units), dtype=np.float32)
-        self.values = np.zeros((self.buffer_size, self.n_rl_units), dtype=np.float32)
-        self.log_probs = np.zeros((self.buffer_size, self.n_rl_units), dtype=np.float32)
-        self.dones = np.zeros((self.buffer_size, self.n_rl_units), dtype=np.float32)
+        self.latent_actions = np.zeros_like(self.actions)
+        self.rewards = np.zeros(
+            (self.buffer_size, self.n_rl_units), dtype=self.np_float_type
+        )
+        self.values = np.zeros(
+            (self.buffer_size, self.n_rl_units), dtype=self.np_float_type
+        )
+        self.log_probs = np.zeros(
+            (self.buffer_size, self.n_rl_units), dtype=self.np_float_type
+        )
 
         # Computed after rollout
         self.advantages = np.zeros(
-            (self.buffer_size, self.n_rl_units), dtype=np.float32
+            (self.buffer_size, self.n_rl_units), dtype=self.np_float_type
         )
-        self.returns = np.zeros((self.buffer_size, self.n_rl_units), dtype=np.float32)
+        self.returns = np.zeros(
+            (self.buffer_size, self.n_rl_units), dtype=self.np_float_type
+        )
 
         self.pos = 0
         self.full = False
         self.generator_ready = False
+
+    def retain_transition_at(self, index: int) -> None:
+        """Keeping one stored transition and discard the rest of the rollout."""
+        carried = {
+            "observations": self.observations[index].copy(),
+            "actions": self.actions[index].copy(),
+            "latent_actions": self.latent_actions[index].copy(),
+            "rewards": self.rewards[index].copy(),
+            "values": self.values[index].copy(),
+            "log_probs": self.log_probs[index].copy(),
+        }
+        self.reset()
+        self.observations[0] = carried["observations"]
+        self.actions[0] = carried["actions"]
+        self.latent_actions[0] = carried["latent_actions"]
+        self.rewards[0] = carried["rewards"]
+        self.values[0] = carried["values"]
+        self.log_probs[0] = carried["log_probs"]
+        self.pos = 1
 
     def add(
         self,
         obs: np.ndarray,
         action: np.ndarray,
         reward: np.ndarray,
-        done: np.ndarray,
         value: np.ndarray,
         log_prob: np.ndarray,
+        latent_action: np.ndarray | None = None,
     ) -> None:
         """Add a transition to the buffer.
 
@@ -285,9 +332,9 @@ class RolloutBuffer:
             obs: Observation of the agents.
             action: Action taken by the agents.
             reward: Reward obtained.
-            done: Whether the episode ended.
             value: Value estimate from the critic.
             log_prob: Log probability of the action.
+            latent_action: Original Gaussian sample. Required for exact ratios at saturated actions.
 
         Raises:
             OverflowError: If the buffer is already full.  The buffer must be either
@@ -308,59 +355,77 @@ class RolloutBuffer:
 
         self.observations[self.pos] = np.array(obs).copy()
         self.actions[self.pos] = np.array(action).copy()
+        if latent_action is None:
+            epsilon = np.finfo(self.np_float_type).eps
+            latent_action = np.arctanh(
+                np.clip(self.actions[self.pos], -1 + epsilon, 1 - epsilon)
+            )
+        self.latent_actions[self.pos] = np.array(latent_action).copy()
         self.rewards[self.pos] = np.array(reward).flatten().copy()
-        self.dones[self.pos] = np.array(done).flatten().copy()
         self.values[self.pos] = np.array(value).flatten().copy()
         self.log_probs[self.pos] = np.array(log_prob).flatten().copy()
-        # flattening the rewards, dones, values, log_probs array to (n_units,) size
+        # flattening rewards, values and log_probs to (n_units,) size
 
         self.pos += 1
         if self.pos >= self.buffer_size:
             self.full = True
 
-    def compute_returns_and_advantages(
-        self, last_values: np.ndarray, dones: np.ndarray
-    ) -> None:
+    def ensure_capacity(self, required_size: int) -> None:
+        """Grow the buffer without losing transitions already collected."""
+        if required_size <= self.buffer_size:
+            return
+
+        new_size = max(required_size, self.buffer_size * 2)
+        array_names = (
+            "observations",
+            "actions",
+            "latent_actions",
+            "rewards",
+            "values",
+            "log_probs",
+            "advantages",
+            "returns",
+        )
+        for name in array_names:
+            current = getattr(self, name)
+            expanded = np.zeros((new_size, *current.shape[1:]), dtype=current.dtype)
+            expanded[: self.pos] = current[: self.pos]
+            setattr(self, name, expanded)
+
+        self.buffer_size = new_size
+        self.full = False
+        self.generator_ready = False
+
+    def compute_returns_and_advantages(self, last_values: np.ndarray) -> None:
         """Use Generalized Advantage Estimation to compute the advantage.
 
         To obtain the lambda-return, the advantage is added to the value estimate.
 
         Args:
             last_values: Value estimation for the last step.
-            dones: Whether the last step was terminal.
         """
-        # taking the final value estimates and episode-end flags,
-        # and making them flat arrays providing one number per agent.
-        last_values = np.array(last_values).flatten()
-        dones = np.array(dones).flatten()
+        # taking the final value estimates and making them flat
+        last_values = np.asarray(last_values, dtype=self.np_float_type).flatten()
 
         # GAE computation
         # starting with running total of zero for each agent.
-        last_gae_lam = np.zeros(self.n_rl_units, dtype=np.float32)
+        last_gae_lam = np.zeros(self.n_rl_units, dtype=self.np_float_type)
         buffer_size = self.pos if not self.full else self.buffer_size
 
         # backward loop
         for step in reversed(range(buffer_size)):
             if step == buffer_size - 1:
                 # if at the last step, use the last_vlaues given as input
-                next_non_terminal = 1.0 - dones
                 next_values = last_values
             else:
-                # for all the other steps, get the next value and next episode flag.
-                next_non_terminal = 1.0 - self.dones[step + 1]
+                # for all the other steps, get the next value
                 next_values = self.values[step + 1]
 
             # TD error
-            delta = (
-                self.rewards[step]
-                + self.gamma * next_values * next_non_terminal
-                - self.values[step]
-            )
+            delta = self.rewards[step] + self.gamma * next_values - self.values[step]
 
             # GAE advantage
-            last_gae_lam = (
-                delta + self.gamma * self.gae_lambda * next_non_terminal * last_gae_lam
-            )
+            last_gae_lam = delta + self.gamma * self.gae_lambda * last_gae_lam
             self.advantages[step] = last_gae_lam
 
         # Returns = advantages + values
@@ -384,7 +449,7 @@ class RolloutBuffer:
             )
 
         buffer_size = self.pos if not self.full else self.buffer_size
-        indices = np.random.permutation(buffer_size)
+        indices = self.rng.permutation(buffer_size)
 
         if batch_size is None:
             batch_size = buffer_size
@@ -413,10 +478,14 @@ class RolloutBuffer:
             self.log_probs[indices],
             self.advantages[indices],
             self.returns[indices],
+            self.latent_actions[indices],
         )
 
         return RolloutBufferSamples(
-            *(convert_to_tensors(array=x, dtype=self.float_type, device=self.device) for x in data)
+            *(
+                convert_to_tensors(array=x, dtype=self.float_type, device=self.device)
+                for x in data
+            )
         )
 
     def size(self) -> int:

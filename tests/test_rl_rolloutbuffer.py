@@ -23,14 +23,16 @@ def make_rollout_buffer(
     n_rl_units=2,
     gamma=0.99,
     gae_lambda=0.95,
+    float_type=None,
 ):
+    float_type = float_type or th.float32
     return RolloutBuffer(
         buffer_size=buffer_size,
         obs_dim=obs_dim,
         act_dim=act_dim,
         n_rl_units=n_rl_units,
         device=th.device("cpu"),
-        float_type=th.float32,
+        float_type=float_type,
         gamma=gamma,
         gae_lambda=gae_lambda,
     )
@@ -43,10 +45,9 @@ def fill_buffer(buf, n_steps=None, seed=0):
         obs = rng.random((buf.n_rl_units, buf.obs_dim)).astype(np.float32)
         act = rng.random((buf.n_rl_units, buf.act_dim)).astype(np.float32)
         rew = rng.random(buf.n_rl_units).astype(np.float32)
-        done = np.zeros(buf.n_rl_units, dtype=np.float32)
         val = rng.random(buf.n_rl_units).astype(np.float32)
         lp = rng.random(buf.n_rl_units).astype(np.float32) - 1.0
-        buf.add(obs, act, rew, done, val, lp)
+        buf.add(obs, act, rew, val, lp)
 
 
 @pytest.mark.require_learning
@@ -57,7 +58,6 @@ def test_rollout_buffer_init_shapes():
     assert buf.rewards.shape == (10, 4)
     assert buf.values.shape == (10, 4)
     assert buf.log_probs.shape == (10, 4)
-    assert buf.dones.shape == (10, 4)
     assert buf.advantages.shape == (10, 4)
     assert buf.returns.shape == (10, 4)
 
@@ -69,6 +69,40 @@ def test_rollout_buffer_init_state():
     assert buf.full is False
     assert buf.generator_ready is False
     assert buf.size() == 0
+
+
+@pytest.mark.require_learning
+def test_rollout_buffer_uses_configured_float_type():
+    buf = make_rollout_buffer(
+        buffer_size=2,
+        obs_dim=1,
+        act_dim=1,
+        n_rl_units=1,
+        float_type=th.float16,
+    )
+    buf.add(
+        obs=np.array([[1.0]]),
+        action=np.array([[2.0]]),
+        reward=np.array([3.0]),
+        value=np.array([4.0]),
+        log_prob=np.array([5.0]),
+    )
+    buf.compute_returns_and_advantages(last_values=np.array([6.0]))
+
+    for array in (
+        buf.observations,
+        buf.actions,
+        buf.rewards,
+        buf.values,
+        buf.log_probs,
+        buf.advantages,
+        buf.returns,
+    ):
+        assert array.dtype == np.float16
+
+    batch = next(buf.get())
+    assert batch.observations.dtype == th.float16
+    assert batch.returns.dtype == th.float16
 
 
 @pytest.mark.require_learning
@@ -93,12 +127,11 @@ def test_rollout_buffer_add_increments_pos():
     obs = np.ones((buf.n_rl_units, buf.obs_dim), dtype=np.float32)
     act = np.ones((buf.n_rl_units, buf.act_dim), dtype=np.float32)
     rew = np.ones(buf.n_rl_units, dtype=np.float32)
-    done = np.zeros(buf.n_rl_units, dtype=np.float32)
     val = np.ones(buf.n_rl_units, dtype=np.float32)
     lp = np.zeros(buf.n_rl_units, dtype=np.float32)
 
     for i in range(1, 6):
-        buf.add(obs, act, rew, done, val, lp)
+        buf.add(obs, act, rew, val, lp)
         assert buf.pos == i
         assert buf.size() == i
 
@@ -109,16 +142,14 @@ def test_rollout_buffer_add_stores_correct_values():
     obs = np.array([[1.0, 2.0]], dtype=np.float32)
     act = np.array([[0.5, -0.5]], dtype=np.float32)
     rew = np.array([3.0], dtype=np.float32)
-    done = np.array([0.0], dtype=np.float32)
     val = np.array([0.7], dtype=np.float32)
     lp = np.array([-1.2], dtype=np.float32)
 
-    buf.add(obs, act, rew, done, val, lp)
+    buf.add(obs, act, rew, val, lp)
 
     np.testing.assert_array_almost_equal(buf.observations[0, 0], [1.0, 2.0])
     np.testing.assert_array_almost_equal(buf.actions[0, 0], [0.5, -0.5])
     assert buf.rewards[0, 0] == pytest.approx(3.0)
-    assert buf.dones[0, 0] == pytest.approx(0.0)
     assert buf.values[0, 0] == pytest.approx(0.7)
     assert buf.log_probs[0, 0] == pytest.approx(-1.2)
 
@@ -136,26 +167,41 @@ def test_rollout_buffer_add_beyond_capacity_sets_full():
     obs = np.zeros((buf.n_rl_units, buf.obs_dim), dtype=np.float32)
     act = np.zeros((buf.n_rl_units, buf.act_dim), dtype=np.float32)
     rew = np.zeros(buf.n_rl_units, dtype=np.float32)
-    done = np.zeros(buf.n_rl_units, dtype=np.float32)
     val = np.zeros(buf.n_rl_units, dtype=np.float32)
     lp = np.zeros(buf.n_rl_units, dtype=np.float32)
 
     for _ in range(3):
-        buf.add(obs, act, rew, done, val, lp)
+        buf.add(obs, act, rew, val, lp)
 
     assert buf.pos == 3
     assert buf.size() == 3
     assert buf.full is True
 
     with pytest.raises(OverflowError):
-        buf.add(obs, act, rew, done, val, lp)
+        buf.add(obs, act, rew, val, lp)
     assert buf.full is True
     assert buf.size() == 3
 
 
 @pytest.mark.require_learning
-def test_gae_single_step_non_terminal():
-    """For 1 step, 1 agent, non-terminal: advantage = TD error."""
+def test_rollout_buffer_expands_without_losing_transitions():
+    buf = make_rollout_buffer(buffer_size=2, n_rl_units=1, obs_dim=1, act_dim=1)
+    fill_buffer(buf, n_steps=2, seed=7)
+    original_observations = buf.observations.copy()
+    original_rewards = buf.rewards.copy()
+
+    buf.ensure_capacity(3)
+
+    assert buf.buffer_size >= 3
+    assert buf.pos == 2
+    assert buf.full is False
+    np.testing.assert_array_equal(buf.observations[:2], original_observations)
+    np.testing.assert_array_equal(buf.rewards[:2], original_rewards)
+
+
+@pytest.mark.require_learning
+def test_gae_single_step():
+    """For 1 step and 1 agent the advantage equals the TD error."""
     gamma, gae_lambda = 0.99, 0.95
     buf = make_rollout_buffer(
         buffer_size=1,
@@ -170,53 +216,14 @@ def test_gae_single_step_non_terminal():
         obs=np.array([[0.0]]),
         action=np.array([[0.0]]),
         reward=np.array([r]),
-        done=np.array([0.0]),
         value=np.array([v]),
         log_prob=np.array([0.0]),
     )
 
-    buf.compute_returns_and_advantages(
-        last_values=np.array([v_next]),
-        dones=np.array([0.0]),
-    )
+    buf.compute_returns_and_advantages(last_values=np.array([v_next]))
 
     expected_advantage = r + gamma * v_next - v
     expected_return = expected_advantage + v
-
-    assert buf.advantages[0, 0] == pytest.approx(expected_advantage, abs=1e-5)
-    assert buf.returns[0, 0] == pytest.approx(expected_return, abs=1e-5)
-
-
-@pytest.mark.require_learning
-def test_gae_single_step_terminal():
-    """For a terminal episode end, bootstrap value must not propagate."""
-    gamma, gae_lambda = 0.99, 0.95
-    buf = make_rollout_buffer(
-        buffer_size=1,
-        obs_dim=1,
-        act_dim=1,
-        n_rl_units=1,
-        gamma=gamma,
-        gae_lambda=gae_lambda,
-    )
-    r, v = 2.0, 1.0
-    buf.add(
-        obs=np.array([[0.0]]),
-        action=np.array([[0.0]]),
-        reward=np.array([r]),
-        done=np.array([0.0]),
-        value=np.array([v]),
-        log_prob=np.array([0.0]),
-    )
-
-    # done=1 — so no bootstrapping from last_values
-    buf.compute_returns_and_advantages(
-        last_values=np.array([999.0]),
-        dones=np.array([1.0]),
-    )
-
-    expected_advantage = r - v
-    expected_return = expected_advantage + v  # = r
 
     assert buf.advantages[0, 0] == pytest.approx(expected_advantage, abs=1e-5)
     assert buf.returns[0, 0] == pytest.approx(expected_return, abs=1e-5)
@@ -243,15 +250,11 @@ def test_gae_multi_step_manual():
             obs=np.array([[0.0]]),
             action=np.array([[0.0]]),
             reward=np.array([r]),
-            done=np.array([0.0]),
             value=np.array([v]),
             log_prob=np.array([0.0]),
         )
 
-    buf.compute_returns_and_advantages(
-        last_values=np.array([v_next]),
-        dones=np.array([0.0]),
-    )
+    buf.compute_returns_and_advantages(last_values=np.array([v_next]))
 
     delta_1 = r1 + gamma * v_next - v1
     gae_1 = delta_1
@@ -286,15 +289,11 @@ def test_gae_lambda_zero_equals_td_error():
             obs=np.array([[0.0]]),
             action=np.array([[0.0]]),
             reward=np.array([r]),
-            done=np.array([0.0]),
             value=np.array([v]),
             log_prob=np.array([0.0]),
         )
 
-    buf.compute_returns_and_advantages(
-        last_values=np.array([v_next]),
-        dones=np.array([0.0]),
-    )
+    buf.compute_returns_and_advantages(last_values=np.array([v_next]))
 
     next_vals = [values[1], values[2], v_next]
     for step, (r, v, nv) in enumerate(zip(rewards, values, next_vals)):
@@ -304,7 +303,7 @@ def test_gae_lambda_zero_equals_td_error():
 
 @pytest.mark.require_learning
 def test_gae_lambda_one_gamma_one_monte_carlo():
-    """with gamma=1, gae_lambda=1, terminal, should return equal undiscounted reward sums."""
+    """With gamma and gae_lambda at 1 returns equal undiscounted reward sums."""
     gamma, gae_lambda = 1.0, 1.0
     T = 4
     buf = make_rollout_buffer(
@@ -323,15 +322,11 @@ def test_gae_lambda_one_gamma_one_monte_carlo():
             obs=np.array([[0.0]]),
             action=np.array([[0.0]]),
             reward=np.array([r]),
-            done=np.array([0.0]),
             value=np.array([v]),
             log_prob=np.array([0.0]),
         )
 
-    buf.compute_returns_and_advantages(
-        last_values=np.array([0.0]),
-        dones=np.array([1.0]),
-    )
+    buf.compute_returns_and_advantages(last_values=np.array([0.0]))
 
     for t in range(T):
         assert buf.returns[t, 0] == pytest.approx(float(T - t), abs=1e-5)
@@ -339,8 +334,8 @@ def test_gae_lambda_one_gamma_one_monte_carlo():
 
 @pytest.mark.require_learning
 def test_gae_multi_agent_independence():
-    """One agent's rewards must not cause issue with another agent's advantages."""
-    gamma, gae_lambda = 0.99, 0.95
+    """Verify hand-calculated GAE independently for two agents."""
+    gamma, gae_lambda = 0.9, 0.8
     buf = make_rollout_buffer(
         buffer_size=3,
         obs_dim=1,
@@ -350,42 +345,25 @@ def test_gae_multi_agent_independence():
         gae_lambda=gae_lambda,
     )
 
-    for _ in range(3):
+    rewards = [[1.0, 0.0], [2.0, -1.0], [3.0, 0.5]]
+    values = [[0.5, 0.2], [0.4, 0.1], [0.3, -0.2]]
+    for reward, value in zip(rewards, values):
         buf.add(
             obs=np.zeros((2, 1), dtype=np.float32),
             action=np.zeros((2, 1), dtype=np.float32),
-            reward=np.array([1.0, 0.0]),
-            done=np.zeros(2, dtype=np.float32),
-            value=np.array([0.5, 0.5]),
+            reward=np.array(reward),
+            value=np.array(value),
             log_prob=np.zeros(2, dtype=np.float32),
         )
 
-    buf.compute_returns_and_advantages(
-        last_values=np.array([0.5, 0.5]),
-        dones=np.zeros(2),
+    buf.compute_returns_and_advantages(last_values=np.array([0.25, 0.4]))
+
+    expected_advantages = np.array(
+        [[3.72272, -0.482096], [3.976, -0.5168], [2.925, 1.06]]
     )
-
-    for t in range(3):
-        assert abs(buf.advantages[t, 1]) < abs(buf.advantages[t, 0]), (
-            f"step {t}: agent-1 advantage {buf.advantages[t, 1]:.4f} should be "
-            f"smaller than agent-0 advantage {buf.advantages[t, 0]:.4f}"
-        )
-
-
-@pytest.mark.require_learning
-def test_gae_returns_equal_advantages_plus_values():
-    """returns == advantages + values for every step and agent."""
-    buf = make_rollout_buffer(buffer_size=6, n_rl_units=3)
-    fill_buffer(buf, n_steps=6)
-
-    last_values = np.random.rand(3).astype(np.float32)
-    buf.compute_returns_and_advantages(last_values, dones=np.zeros(3, dtype=np.float32))
-
-    np.testing.assert_array_almost_equal(
-        buf.returns[: buf.pos],
-        buf.advantages[: buf.pos] + buf.values[: buf.pos],
-        decimal=5,
-    )
+    expected_returns = np.array([[4.22272, -0.282096], [4.376, -0.4168], [3.225, 0.86]])
+    np.testing.assert_allclose(buf.advantages, expected_advantages, atol=1e-5)
+    np.testing.assert_allclose(buf.returns, expected_returns, atol=1e-5)
 
 
 @pytest.mark.require_learning
@@ -403,10 +381,7 @@ def test_rollout_buffer_get_full_batch():
     """get(batch_size=None) yields one batch with all steps and correct shapes."""
     buf = make_rollout_buffer(buffer_size=5, obs_dim=3, act_dim=2, n_rl_units=2)
     fill_buffer(buf, n_steps=5)
-    buf.compute_returns_and_advantages(
-        last_values=np.zeros(2, dtype=np.float32),
-        dones=np.zeros(2, dtype=np.float32),
-    )
+    buf.compute_returns_and_advantages(last_values=np.zeros(2, dtype=np.float32))
 
     batches = list(buf.get(batch_size=None))
     assert len(batches) == 1
@@ -422,22 +397,45 @@ def test_rollout_buffer_get_full_batch():
 
 
 @pytest.mark.require_learning
-def test_rollout_buffer_get_mini_batches_cover_all_steps():
-    """Mini-batch iteration must cover every step exactly once."""
-    T = 8
-    buf = make_rollout_buffer(buffer_size=T, obs_dim=2, act_dim=1, n_rl_units=1)
-    fill_buffer(buf, n_steps=T)
-    buf.compute_returns_and_advantages(
-        last_values=np.zeros(1, dtype=np.float32),
-        dones=np.zeros(1, dtype=np.float32),
-    )
+def test_rollout_buffer_mini_batches_preserve_rows_and_cover_all_steps():
+    """Shuffling must keep fields aligned and yield every transition once."""
+    n_steps = 8
+    buf = make_rollout_buffer(buffer_size=n_steps, obs_dim=2, act_dim=1, n_rl_units=2)
+    for step in range(n_steps):
+        marker = float(step)
+        buf.add(
+            obs=np.array(
+                [[marker, marker + 10], [marker + 20, marker + 30]],
+                dtype=np.float32,
+            ),
+            action=np.array([[marker + 40], [marker + 50]], dtype=np.float32),
+            reward=np.zeros(2, dtype=np.float32),
+            value=np.array([marker + 60, marker + 70], dtype=np.float32),
+            log_prob=np.array([marker + 80, marker + 90], dtype=np.float32),
+        )
+    buf.compute_returns_and_advantages(last_values=np.zeros(2, dtype=np.float32))
 
-    total_samples = 0
+    seen_steps = []
     for batch in buf.get(batch_size=2):
         assert isinstance(batch, RolloutBufferSamples)
-        total_samples += batch.observations.shape[0]
+        for row in range(batch.observations.shape[0]):
+            marker = batch.observations[row, 0, 0].item()
+            seen_steps.append(int(marker))
+            th.testing.assert_close(
+                batch.observations[row],
+                th.tensor([[marker, marker + 10], [marker + 20, marker + 30]]),
+            )
+            th.testing.assert_close(
+                batch.actions[row], th.tensor([[marker + 40], [marker + 50]])
+            )
+            th.testing.assert_close(
+                batch.old_values[row], th.tensor([marker + 60, marker + 70])
+            )
+            th.testing.assert_close(
+                batch.old_log_probs[row], th.tensor([marker + 80, marker + 90])
+            )
 
-    assert total_samples == T
+    assert sorted(seen_steps) == list(range(n_steps))
 
 
 @pytest.mark.require_learning
@@ -445,10 +443,7 @@ def test_rollout_buffer_get_partial_fill():
     """A partially-filled buffer must only yield the filled steps."""
     buf = make_rollout_buffer(buffer_size=10, obs_dim=2, act_dim=1, n_rl_units=1)
     fill_buffer(buf, n_steps=4)
-    buf.compute_returns_and_advantages(
-        last_values=np.zeros(1, dtype=np.float32),
-        dones=np.zeros(1, dtype=np.float32),
-    )
+    buf.compute_returns_and_advantages(last_values=np.zeros(1, dtype=np.float32))
 
     batches = list(buf.get(batch_size=None))
     assert batches[0].observations.shape[0] == 4
@@ -473,7 +468,6 @@ def test_full_episode_rollout():
             obs=rng.random((n_agents, obs_dim)).astype(np.float32),
             action=rng.random((n_agents, act_dim)).astype(np.float32),
             reward=rng.random(n_agents).astype(np.float32),
-            done=np.zeros(n_agents, dtype=np.float32),
             value=rng.random(n_agents).astype(np.float32),
             log_prob=-rng.random(n_agents).astype(np.float32),
         )
@@ -481,12 +475,7 @@ def test_full_episode_rollout():
     assert buf.size() == T
 
     last_values = rng.random(n_agents).astype(np.float32)
-    buf.compute_returns_and_advantages(last_values, dones=np.zeros(n_agents))
-
-    # returns == advantages + values
-    np.testing.assert_array_almost_equal(
-        buf.returns, buf.advantages + buf.values, decimal=5
-    )
+    buf.compute_returns_and_advantages(last_values)
 
     # Two PPO epochs over mini-batches of size 4
     for _epoch in range(2):

@@ -8,16 +8,20 @@ import torch as th
 from torch.nn import functional as F
 
 from assume.common.base import LearningStrategy
-from assume.reinforcement_learning.algorithms.base_algorithm import A2CAlgorithm
+from assume.reinforcement_learning.algorithms.base_algorithm import ActorCriticAlgorithm
+from assume.reinforcement_learning.buffer import ReplayBuffer
 from assume.reinforcement_learning.learning_utils import (
+    NormalActionNoise,
+    linear_schedule_func,
     polyak_update,
+    transform_buffer_data,
 )
 from assume.reinforcement_learning.neural_network_architecture import CriticDDPG
 
 logger = logging.getLogger(__name__)
 
 
-class DDPG(A2CAlgorithm):
+class DDPG(ActorCriticAlgorithm):
     """Deep Deterministic Policy Gradient (DDPG) Algorithm.
 
     An off-policy actor-critic algorithm that uses deterministic policy gradients
@@ -60,9 +64,84 @@ class DDPG(A2CAlgorithm):
         # Define the critic architecture class for DDPG (single critic)
         self.critic_architecture_class = CriticDDPG
 
+        # Episodes of random actions before learning starts
+        self.episodes_collecting_initial_experience = (
+            self.learning_config.off_policy.episodes_collecting_initial_experience
+        )
+
+    def create_buffer(self, time_step) -> ReplayBuffer:
+        """Create the replay buffer this off-policy algorithm samples from.
+
+        Args:
+            time_step: Not used for this algorithm, but included for interface consistency.
+        """
+        return ReplayBuffer(
+            buffer_size=self.learning_config.off_policy.replay_buffer_size,
+            obs_dim=self.obs_dim,
+            act_dim=self.act_dim,
+            n_rl_units=len(self.learning_role.rl_strats),
+            device=self.device,
+            float_type=self.float_type,
+        )
+
+    def store_experience(self, cache: dict, device) -> None:
+        """Append the cached data to the replay buffer in one go.
+
+        The replay buffer stores transitions batched over time, so the cache can
+        be transformed and added as a single block. Rewriting the dicts gives
+        ``obs.shape == (n_timesteps, n_rl_units, obs_dim)``, ordered by the
+        unit_id names.
+        """
+        unit_id_order = list(self.learning_role.rl_strats.keys())
+
+        self.buffer.add(
+            obs=transform_buffer_data(
+                cache["obs"], device, unit_id_order, self.float_type
+            ),
+            actions=transform_buffer_data(
+                cache["actions"], device, unit_id_order, self.float_type
+            ),
+            reward=transform_buffer_data(
+                cache["rewards"], device, unit_id_order, self.float_type
+            ),
+        )
+
+    def setup_action_noise_schedule(self) -> None:
+        """Set up the decay schedule of the exploration noise.
+
+        The noise decay factor is applied to the action noise of every
+        strategy at each policy update.
+        """
+        off_policy_config = self.learning_config.off_policy
+
+        if off_policy_config.action_noise_schedule == "linear":
+            self.calc_noise_from_progress = linear_schedule_func(
+                off_policy_config.noise_dt
+            )
+        else:
+            self.calc_noise_from_progress = lambda x: off_policy_config.noise_dt
+
+    def setup_strategy_noise(self, strategy: "LearningStrategy") -> None:
+        """Give the strategy its own action noise process for exploration.
+
+        DDPG and its TD3 subclass act deterministically, so exploration is driven by
+        the noise added to the actor output, preceded by an initial phase of purely
+        random actions.
+        """
+        off_policy_config = self.learning_config.off_policy
+
+        strategy.collect_initial_experience_mode = True
+        strategy.action_noise = NormalActionNoise(
+            mu=0.0,
+            sigma=off_policy_config.noise_sigma,
+            action_dimension=strategy.act_dim,
+            scale=off_policy_config.noise_scale,
+            dt=off_policy_config.noise_dt,
+        )
+
     def get_action(
         self, strategy: "LearningStrategy", obs: th.Tensor
-    ) -> tuple[th.Tensor, th.Tensor]:
+    ) -> tuple[th.Tensor, th.Tensor, None]:
         """Sample an action using the off-policy strategy.
 
         During learning mode the agent either performs pure-noise initial
@@ -70,8 +149,8 @@ class DDPG(A2CAlgorithm):
         Gaussian action noise.  During evaluation mode the actor is used
         without any noise.
 
-        This default implementation is shared by TD3 and DDPG.  PPO overrides
-        it with its own stochastic Gaussian sampling.
+        Shared with the TD3 subclass.  Neither has extra per-action data to
+        cache, so `extra_data` is always None.
         """
         if strategy.learning_mode and not strategy.evaluation_mode:
             if strategy.collect_initial_experience_mode:
@@ -83,7 +162,7 @@ class DDPG(A2CAlgorithm):
                     dtype=strategy.float_type,
                     device=strategy.device,
                 )
-                return noise, noise
+                return noise, noise, None
 
             # PARAMETER-SHARING
             # component 7: actor input
@@ -100,7 +179,7 @@ class DDPG(A2CAlgorithm):
                 strategy.actor.min_output,
                 strategy.actor.max_output,
             )
-            return action, noise
+            return action, noise, None
 
         # Evaluation
         # PARAMETER-SHARING
@@ -113,7 +192,7 @@ class DDPG(A2CAlgorithm):
         noise = th.zeros(
             strategy.act_dim, dtype=strategy.float_type, device=strategy.device
         )
-        return action, noise
+        return action, noise, None
 
     def update_policy(self) -> None:
         """Update actor and critic networks using DDPG algorithm.
@@ -147,10 +226,8 @@ class DDPG(A2CAlgorithm):
         ]
 
         # Update noise decay and learning rate based on training progress
-        progress_remaining = self.learning_role.get_progress_remaining()
-        updated_noise_decay = self.learning_role.calc_noise_from_progress(
-            progress_remaining
-        )
+        progress_remaining = self.get_progress_remaining()
+        updated_noise_decay = self.calc_noise_from_progress(progress_remaining)
         learning_rate = self.learning_role.calc_lr_from_progress(progress_remaining)
 
         # Update learning rates and noise schedules for all strategies
@@ -176,9 +253,7 @@ class DDPG(A2CAlgorithm):
             self.n_updates += 1
 
             # Sample transition batch from replay buffer
-            transitions = self.learning_role.buffer.sample(
-                self.learning_config.batch_size
-            )
+            transitions = self.buffer.sample(self.learning_config.batch_size)
 
             states, actions, next_states, rewards = (
                 transitions.observations,
@@ -196,7 +271,10 @@ class DDPG(A2CAlgorithm):
                                 strategy.unit_id,
                                 next_states[:, i, :],
                             )
-                        ).clamp(-1, 1)
+                        ).clamp(
+                            strategy.actor_target.min_output,
+                            strategy.actor_target.max_output,
+                        )
                         for i, strategy in enumerate(strategies)
                     ]
                 )
@@ -280,7 +358,10 @@ class DDPG(A2CAlgorithm):
 
             for strategy in strategies:
                 parameters = list(strategy.critics.parameters())
-                max_grad_norm = max(p.grad.norm() for p in parameters)
+                max_grad_norm = max(
+                    (p.grad.norm() for p in parameters if p.grad is not None),
+                    default=th.tensor(0.0, device=self.device),
+                )
                 total_norm = th.nn.utils.clip_grad_norm_(
                     parameters, max_norm=self.grad_clip_norm
                 )

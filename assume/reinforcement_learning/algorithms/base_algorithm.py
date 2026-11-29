@@ -1,14 +1,18 @@
 # SPDX-FileCopyrightText: ASSUME Developers
 #
-# SPDX-License-Identifier: AGPL-3.0-or-later
+# SPDX-License-Identifier: MIT
+
 import json
 import logging
 import os
+from pathlib import Path
 
+import pandas as pd
 import torch as th
 from torch.optim import AdamW
 
 from assume.common.base import LearningStrategy
+from assume.common.utils import timestamp2datetime
 from assume.reinforcement_learning.algorithms import actor_architecture_aliases
 from assume.reinforcement_learning.learning_utils import (
     polyak_update,
@@ -54,6 +58,19 @@ class RLAlgorithm:
     obs_dim: int
     conditioning_registry: ConditioningRegistry
 
+    # Per-timestep fields this algorithm caches in the learning role before they are written to the buffer (see ``Learning.cache`` in
+    # learning_role.py). Subclasses extend this tuple with whatever extra data
+    # their update step needs, e.g. PPO/MAPPO add log probabilities.
+    buffer_fields: tuple[str, ...] = (
+        "obs",
+        "actions",
+        "noises",
+        "rewards",
+        "regret",
+        "profit",
+    )
+    retain_buffer_between_episodes = True
+
     def __init__(self, learning_role):
         """Initialize the RL algorithm.
 
@@ -77,6 +94,61 @@ class RLAlgorithm:
 
         self.device = self.learning_role.device
         self.float_type = self.learning_role.float_type
+
+        # Placeholder for exploration noise schedule
+        self.setup_action_noise_schedule()
+
+        # Algorithms that add noise to a deterministic actor set this from their config (see DDPG/TD3)
+        self.episodes_collecting_initial_experience = 0
+
+        # Experience buffer depending on the algorithm type
+        self.buffer = None
+
+    def setup_action_noise_schedule(self) -> None:
+        """Set up the exploration noise schedule of the algorithm,
+        to be specified by the specific subclass algorithm.
+        """
+
+    def setup_strategy_noise(self, strategy: LearningStrategy) -> None:
+        """Attach the exploration noise to a registered strategy,
+            to be specified by the specific subclass algorithm.
+
+        Called by the learning role whenever a strategy registers itself.
+
+        Args:
+            strategy: The learning strategy that registered with the learning role.
+        """
+
+    def get_progress_remaining(self) -> float:
+        """Get the remaining learning progress from the simulation run.
+        Per default consider initial experience episodes and training episodes, and the elapsed time within the current episode.
+
+        Returns:
+            The remaining progress as a float between 0 and 1.
+        """
+        total_duration = self.learning_role.end - self.learning_role.start
+        elapsed_duration = (
+            self.learning_role.context.current_timestamp - self.learning_role.start
+        )
+
+        initial_experience_episodes = self.episodes_collecting_initial_experience
+        learning_episodes = (
+            self.learning_config.training_episodes - initial_experience_episodes
+        )
+
+        if self.learning_role.episodes_done < initial_experience_episodes:
+            progress_remaining = 1
+        else:
+            progress_remaining = (
+                1
+                - (
+                    (self.learning_role.episodes_done - initial_experience_episodes)
+                    / learning_episodes
+                )
+                - ((1 / learning_episodes) * (elapsed_duration / total_duration))
+            )
+
+        return progress_remaining
 
     def update_learning_rate(
         self,
@@ -110,7 +182,7 @@ class RLAlgorithm:
 
     def get_action(
         self, strategy: "LearningStrategy", obs: th.Tensor
-    ) -> tuple[th.Tensor, th.Tensor]:
+    ) -> tuple[th.Tensor, th.Tensor, dict[str, object] | None]:
         """Sample an action for strategy given observation *obs*.
 
         Each concrete algorithm overrides this method with its own sampling
@@ -121,9 +193,113 @@ class RLAlgorithm:
             obs: Flat observation tensor for a single time-step.
 
         Returns:
-            A (action, noise) tuple, both tensors on the same device as strategy.
+            A (action, noise, extra_data) tuple. `action` and `noise` are
+            tensors on the same device as strategy. `extra_data` is a dict
+            mapping buffer field name to value for whatever extra data this
+            algorithm wants cached alongside the action (see
+            ``RLAlgorithm.buffer_fields``), or None when there is nothing
+            extra to cache — e.g. off-policy algorithms have no extra
+            per-action data, while PPO/MAPPO return their value estimate
+            and log-prob for later use in ``Learning.add_actions_to_cache``.
         """
         raise NotImplementedError(f"{type(self).__name__} must implement get_action()")
+
+    def create_buffer(self, time_step):
+        """Create the experience buffer this algorithm learns from.
+
+        Called once per training episode (see ``run_learning``), after ``initialize_policy``
+        so that obs/act dimensions exist, and after all strategies have registered with
+        the learning role.
+
+        Args:
+            time_step: The simulation time step. Used by on-policy algorithms to
+                size the rollout to one ``train_freq`` window; off-policy
+                algorithms ignore it.
+
+        Returns:
+            The buffer, which the caller stores in ``inter_episodic_data`` and
+            re-injects into every subsequent episode's algorithm instance.
+        """
+        raise NotImplementedError(
+            f"{type(self).__name__} must implement create_buffer()"
+        )
+
+    def store_experience(self, cache: dict, device) -> None:
+        """Write one update window of cached experience into ``self.buffer``.
+
+        Called from ``Learning._store_to_buffer_and_update_sync`` once the cache
+        has been validated, just before ``update_policy``.
+
+        Args:
+            cache: Maps each of ``self.buffer_fields`` to a nested dict of
+                ``{timestamp: {unit_id: [value]}}``.
+            device: The device the transformed data should be built on.
+        """
+        raise NotImplementedError(
+            f"{type(self).__name__} must implement store_experience()"
+        )
+
+    def _updates_per_episode(self) -> int:
+        """Number of ``train_freq`` intervals in the simulation horizon.
+
+        This is how many times an update (and thus a call to
+        ``write_rl_grad_params_to_output``) fires per episode — used to
+        translate a per-episode step count into a cross-episode offset,
+        since ``Learning.update_steps`` resets to 0 every episode (a fresh
+        ``Learning`` instance is built per episode, see ``init_logging``),
+        while ``episodes_done`` persists across episodes.
+        """
+
+        start = timestamp2datetime(self.learning_role.start)
+        end = timestamp2datetime(self.learning_role.end)
+        return int((end - start) / pd.Timedelta(self.learning_config.train_freq))
+
+    def compute_gradient_step_range(
+        self, unit_params_list: list[dict]
+    ) -> tuple[range, int]:
+        """Compute the gradient-step range and base step for output logging.
+
+        Called from ``Learning.write_rl_grad_params_to_output`` to determine
+        how many gradient steps were performed in this update call, and what
+        global step index (across the whole training run so far) to start
+        counting from.
+
+        This default implementation covers off-policy algorithms (TD3/DDPG),
+        which perform a fixed, configured number of gradient steps per update
+        and need to account for gradient steps done in previous episodes
+        (see ``_updates_per_episode``). PPO/MAPPO override this: they have no
+        "initial experience" phase and no fixed configured `gradient_steps`
+        (the number of steps per update equals `len(unit_params_list)`), but
+        still need the same kind of cross-episode offset.
+
+        Args:
+            unit_params_list: List of per-gradient-step dicts mapping unit_id
+                to its actor/critic losses for that step.
+
+        Returns:
+            A (gradient_step_range, base_step) tuple.
+        """
+        learning_role = self.learning_role
+        off_policy_config = self.learning_config.off_policy
+
+        actual_gradient_steps = off_policy_config.gradient_steps
+        gradient_step_range = range(actual_gradient_steps)
+
+        # gradient steps performed in previous training episodes
+        gradient_steps_done = (
+            max(
+                learning_role.episodes_done
+                - self.episodes_collecting_initial_experience,
+                0,
+            )
+            * self._updates_per_episode()
+            * off_policy_config.gradient_steps
+        )
+        base_step = (
+            gradient_steps_done + learning_role.update_steps * actual_gradient_steps
+        )
+
+        return gradient_step_range, base_step
 
     def update_policy(self) -> None:
         """Update the policy parameters.
@@ -147,15 +323,14 @@ class RLAlgorithm:
             "algorithm you use."
         )
 
-    def load_obj(self, directory: str):
+    def load_obj(self, directory: Path):
         """Load a serialized object from directory.
 
         Loads a PyTorch serialized object from the specified directory path.
         The object is loaded onto the device specified by the algorithm's configuration.
 
         Args:
-            directory: Path to the directory containing the serialized object.
-                Should point to a valid .pt file.
+            directory: Path to the serialized object (.pt file).
 
         Returns:
             object: The deserialized Python object.
@@ -165,7 +340,7 @@ class RLAlgorithm:
         """
         return th.load(directory, map_location=self.device, weights_only=True)
 
-    def load_params(self, directory: str) -> None:
+    def load_params(self, directory: Path) -> None:
         """Load learning parameters from disk.
 
         Abstract method that should be implemented by subclasses to load
@@ -261,7 +436,7 @@ class RLAlgorithm:
         )
 
 
-class A2CAlgorithm(RLAlgorithm):
+class ActorCriticAlgorithm(RLAlgorithm):
     """Base actor-critic algorithm class.
 
     Provides shared functionality for actor-critic reinforcement learning algorithms
@@ -279,7 +454,7 @@ class A2CAlgorithm(RLAlgorithm):
             TD3 and DDPG use target networks (True), PPO does not (False).
 
     Example:
-        >>> class ActorCriticAlgorithm(A2CAlgorithm):
+        >>> class ActorCriticAlgorithm(ActorCriticAlgorithm):
         ...     def update_policy(self):
         ...         # Custom actor-critic update logic
         ...         pass
@@ -464,19 +639,24 @@ class A2CAlgorithm(RLAlgorithm):
                 continue
 
             try:
-                critic_params = th.load(critic_path, weights_only=True)
+                critic_params = th.load(
+                    critic_path, weights_only=True, map_location=self.device
+                )
 
                 # Required keys depend on whether algorithm uses target networks
                 required_keys = ["critic", "critic_optimizer"]
                 if self.uses_target_networks:
                     required_keys.append("critic_target")
 
-                for key in required_keys:
-                    if key not in critic_params:
-                        logger.warning(
-                            f"Missing {key} in critic params for {u_id}; skipping."
-                        )
-                        continue
+                missing_keys = [
+                    key for key in required_keys if key not in critic_params
+                ]
+                if missing_keys:
+                    logger.warning(
+                        f"Missing {', '.join(missing_keys)} in critic params for "
+                        f"{u_id}; skipping."
+                    )
+                    continue
 
                 if direct_load:
                     strategy.critics.load_state_dict(critic_params["critic"])
@@ -498,6 +678,7 @@ class A2CAlgorithm(RLAlgorithm):
                         obs_base=strategy.obs_dim,
                         act_dim=strategy.act_dim,
                         unique_obs=strategy.unique_obs_dim,
+                        current_id=str(u_id),
                     )
 
                     if critic_weights is None:
@@ -506,9 +687,8 @@ class A2CAlgorithm(RLAlgorithm):
                         )
                         continue
 
-                    strategy.critics.load_state_dict(critic_weights)
-
                     # Only transfer target critic weights if this algorithm uses target networks
+                    target_critic_weights = None
                     if self.uses_target_networks and "critic_target" in critic_params:
                         target_critic_weights = transfer_weights(
                             model=strategy.target_critics,
@@ -518,6 +698,7 @@ class A2CAlgorithm(RLAlgorithm):
                             obs_base=strategy.obs_dim,
                             act_dim=strategy.act_dim,
                             unique_obs=strategy.unique_obs_dim,
+                            current_id=str(u_id),
                         )
 
                         if target_critic_weights is None:
@@ -526,6 +707,8 @@ class A2CAlgorithm(RLAlgorithm):
                             )
                             continue
 
+                    strategy.critics.load_state_dict(critic_weights)
+                    if target_critic_weights is not None:
                         strategy.target_critics.load_state_dict(target_critic_weights)
 
                     logger.debug(f"Critic weights transferred for {u_id}.")
@@ -836,6 +1019,7 @@ class A2CAlgorithm(RLAlgorithm):
                 act_dim=self.act_dim,
                 unique_obs_dim=self.unique_obs_dim,
                 float_type=self.float_type,
+                hidden_sizes=self.learning_config.critic_hidden_sizes,
             ).to(self.device)
 
             if self.uses_target_networks:
@@ -845,6 +1029,7 @@ class A2CAlgorithm(RLAlgorithm):
                     act_dim=self.act_dim,
                     unique_obs_dim=self.unique_obs_dim,
                     float_type=self.float_type,
+                    hidden_sizes=self.learning_config.critic_hidden_sizes,
                 ).to(self.device)
 
                 strategy.target_critics.load_state_dict(strategy.critics.state_dict())

@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: ASSUME Developers
 #
-# SPDX-License-Identifier: AGPL-3.0-or-later
+# SPDX-License-Identifier: MIT
 
 import pandas as pd
 import pytest
@@ -8,8 +8,7 @@ import pytest
 from assume.common.fast_pandas import FastSeries
 from assume.common.forecaster import SteamgenerationForecaster
 from assume.strategies.naive_strategies import (
-    DsmCapacityHeuristicBalancingNegStrategy,
-    DsmCapacityHeuristicBalancingPosStrategy,
+    DsmCapacityHeuristicBalancingStrategy,
     DsmEnergyOptimizationStrategy,
 )
 from assume.units.steam_generation_plant import SteamPlant
@@ -596,8 +595,8 @@ def steam_plant_with_crm_flex(steam_plant_components_with_hp_b):
         market_prices={"EOM": 0},
     )
     bidding_strategy = {
-        "CRM_pos": DsmCapacityHeuristicBalancingPosStrategy(),
-        "CRM_neg": DsmCapacityHeuristicBalancingNegStrategy(),
+        "CRM_pos": DsmCapacityHeuristicBalancingStrategy(),
+        "CRM_neg": DsmCapacityHeuristicBalancingStrategy(),
     }
     plant = SteamPlant(
         id="A360",
@@ -633,13 +632,13 @@ def test_crm_block_flexibility_and_bidding(steam_plant_with_crm_flex):
         product_tuples.append((index[i], index[i + block_length], None))
 
     # --- POSITIVE CRM ---
-    pos_strategy = DsmCapacityHeuristicBalancingPosStrategy()
+    pos_strategy = DsmCapacityHeuristicBalancingStrategy()
     pos_bids = pos_strategy.calculate_bids(
         steam_plant_with_crm_flex, market_config, product_tuples
     )
     assert isinstance(pos_bids, list)
     # --- NEGATIVE CRM ---
-    neg_strategy = DsmCapacityHeuristicBalancingNegStrategy()
+    neg_strategy = DsmCapacityHeuristicBalancingStrategy()
     neg_bids = neg_strategy.calculate_bids(
         steam_plant_with_crm_flex, market_config, product_tuples
     )
@@ -649,7 +648,29 @@ def test_crm_block_flexibility_and_bidding(steam_plant_with_crm_flex):
 
 
 @pytest.fixture
-def steam_plant_with_price_signal_flex(steam_plant_components_with_hp_b):
+def steam_plant_components_with_hp_b_elec_boiler():
+    """Components fixture with electricity boiler, suitable for electricity_price_signal flexibility."""
+    return {
+        "heat_pump": {
+            "max_power": 30,
+            "cop": 2,
+            "min_power": 0,
+            "ramp_up": 30,
+            "ramp_down": 30,
+        },
+        "boiler": {
+            "max_power": 50,
+            "efficiency": 0.9,
+            "fuel_type": "electricity",
+            "min_power": 0,
+            "ramp_up": 50,
+            "ramp_down": 50,
+        },
+    }
+
+
+@pytest.fixture
+def steam_plant_with_price_signal_flex(steam_plant_components_with_hp_b_elec_boiler):
     index = pd.date_range("2023-01-01", periods=24, freq="h")
     # New price signal: simulate low prices at night, high in afternoon
     price_flex = [30] * 6 + [45] * 6 + [80] * 6 + [50] * 6
@@ -657,7 +678,7 @@ def steam_plant_with_price_signal_flex(steam_plant_components_with_hp_b):
         index,
         demand=0,
         electricity_price=[60] * 24,
-        electricity_price_flex=0,
+        electricity_price_flex=price_flex,
         fuel_prices={},
         thermal_demand=[100] * 24,
         congestion_signal=0,
@@ -674,10 +695,9 @@ def steam_plant_with_price_signal_flex(steam_plant_components_with_hp_b):
         flexibility_measure="electricity_price_signal",
         cost_tolerance=5,
         bidding_strategies=bidding_strategy,
-        components=steam_plant_components_with_hp_b,
+        components=steam_plant_components_with_hp_b_elec_boiler,
         forecaster=forecast,
     )
-    plant.electricity_price_flex = price_flex
     plant.setup_model()
     return plant
 
@@ -697,6 +717,49 @@ def test_electricity_price_signal_flexibility(steam_plant_with_price_signal_flex
     print(f"Low price avg: {low_price_avg:.2f}, High price avg: {high_price_avg:.2f}")
     # Should use more power when price is low than when it's high
     assert low_price_avg >= high_price_avg - 1e-3
+
+
+def test_rolling_horizon_honours_per_timestep_thermal_demand():
+    """Per-timestep thermal demand remains the alternative to an absolute target."""
+    n = 6
+    index = pd.date_range("2023-01-01", periods=n, freq="h")
+    per_timestep_demand = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]
+    plant = SteamPlant(
+        id="test_rolling_steam_per_timestep",
+        unit_operator="test_operator",
+        objective="min_variable_cost",
+        flexibility_measure="cost_based_load_shift",
+        bidding_strategies={"EOM": DsmEnergyOptimizationStrategy()},
+        components={
+            "heat_pump": {
+                "max_power": 100,
+                "min_power": 0,
+                "cop": 1,
+                "ramp_up": 100,
+                "ramp_down": 100,
+            }
+        },
+        forecaster=SteamgenerationForecaster(
+            index=index,
+            demand=0,
+            electricity_price=[50.0] * n,
+            fuel_prices={},
+            thermal_demand=per_timestep_demand,
+        ),
+        demand=0,
+        dsm_optimisation_config={
+            "horizon_mode": "rolling_horizon",
+            "look_ahead_horizon": "4h",
+            "commit_horizon": "2h",
+            "rolling_step": "2h",
+        },
+    )
+    plant.setup_model(presolve=True)
+
+    for timestamp in pd.date_range("2023-01-01", periods=n // 2, freq="2h"):
+        plant._check_and_reoptimize_rolling_window(timestamp)
+
+    assert plant._rh_full_horizon_production == pytest.approx(per_timestep_demand)
 
 
 if __name__ == "__main__":
