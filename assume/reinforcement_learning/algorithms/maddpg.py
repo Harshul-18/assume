@@ -13,7 +13,6 @@ from assume.reinforcement_learning.buffer import ReplayBuffer
 from assume.reinforcement_learning.learning_utils import (
     NormalActionNoise,
     linear_schedule_func,
-    polyak_update,
     transform_buffer_data,
 )
 from assume.reinforcement_learning.neural_network_architecture import CriticDDPG
@@ -233,10 +232,7 @@ class DDPG(ActorCriticAlgorithm):
         # Update learning rates and noise schedules for all strategies
         # PARAMETER-SHARING
         # component 4: loss aggregation
-        critic_optimizers = [
-            strategy.critics.optimizer
-            for strategy in strategies
-        ]
+        critic_optimizers = list(self.critic_optimizers_by_group.values())
         self.update_learning_rate(
             critic_optimizers,
             learning_rate=learning_rate,
@@ -295,10 +291,8 @@ class DDPG(ActorCriticAlgorithm):
             # ------------------------------------------------------------
             # CRITIC UPDATE PHASE
             # ------------------------------------------------------------
-            for strategy in strategies:
-                strategy.critics.optimizer.zero_grad(set_to_none=True)
-
-            total_critic_loss = 0.0
+            self.zero_critic_group_gradients()
+            critic_losses_by_unit: dict[str, th.Tensor] = {}
 
             for i, strategy in enumerate(strategies):
                 critic = strategy.critics
@@ -351,28 +345,23 @@ class DDPG(ActorCriticAlgorithm):
                 critic_loss = F.mse_loss(current_Q_value, target_Q_value)
 
                 unit_params[step][strategy.unit_id]["critic_loss"] = critic_loss.item()
-                total_critic_loss += critic_loss
+                critic_losses_by_unit[strategy.unit_id] = critic_loss
 
-            # Backward pass for critics
+            critic_losses_by_group = self.aggregate_critic_losses(critic_losses_by_unit)
+            total_critic_loss = th.stack(tuple(critic_losses_by_group.values())).sum()
             total_critic_loss.backward()
-
-            for strategy in strategies:
-                parameters = list(strategy.critics.parameters())
-                max_grad_norm = max(
-                    (p.grad.norm() for p in parameters if p.grad is not None),
-                    default=th.tensor(0.0, device=self.device),
-                )
-                total_norm = th.nn.utils.clip_grad_norm_(
-                    parameters, max_norm=self.grad_clip_norm
-                )
-                strategy.critics.optimizer.step()
-
-                unit_params[step][strategy.unit_id]["critic_total_grad_norm"] = (
-                    total_norm
-                )
-                unit_params[step][strategy.unit_id]["critic_max_grad_norm"] = (
-                    max_grad_norm
-                )
+            critic_gradient_metrics = self.clip_and_step_critic_groups(
+                max_norm=self.grad_clip_norm,
+            )
+            for group_id, member_ids in self.critic_group_registry.groups.items():
+                group_metrics = critic_gradient_metrics[group_id]
+                for unit_id in member_ids:
+                    unit_params[step][unit_id]["critic_total_grad_norm"] = group_metrics[
+                        "critic_total_grad_norm"
+                    ]
+                    unit_params[step][unit_id]["critic_max_grad_norm"] = group_metrics[
+                        "critic_max_grad_norm"
+                    ]
 
             # ACTOR UPDATE PHASE (updated every step)
             # PARAMETER-SHARING
@@ -444,20 +433,7 @@ class DDPG(ActorCriticAlgorithm):
                     ] = group_metrics["actor_max_grad_norm"]
 
             # TARGET NETWORK UPDATE PHASE
-            all_critic_params = []
-            all_target_critic_params = []
-            for strategy in strategies:
-                all_critic_params.extend(
-                    strategy.critics.parameters()
-                )
-                all_target_critic_params.extend(
-                    strategy.target_critics.parameters()
-                )
-            polyak_update(
-                all_critic_params,
-                all_target_critic_params,
-                self.learning_config.off_policy.tau,
-            )
+            self.soft_update_critic_targets(tau=self.learning_config.off_policy.tau)
             self.soft_update_actor_targets(
                 tau=self.learning_config.off_policy.tau,
             )

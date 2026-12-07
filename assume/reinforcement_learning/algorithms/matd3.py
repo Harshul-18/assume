@@ -8,7 +8,6 @@ import torch as th
 from torch.nn import functional as F
 
 from assume.reinforcement_learning.algorithms.maddpg import DDPG
-from assume.reinforcement_learning.learning_utils import polyak_update
 from assume.reinforcement_learning.neural_network_architecture import CriticTD3
 
 logger = logging.getLogger(__name__)
@@ -92,9 +91,7 @@ class TD3(DDPG):
         # PARAMETER-SHARING
         # component 4: loss aggregation
         # critics remain independent, so one optimizer exists per strategy.
-        critic_optimizers = [
-            strategy.critics.optimizer for strategy in strategies
-        ]
+        critic_optimizers = list(self.critic_optimizers_by_group.values())
         self.update_learning_rate(
             critic_optimizers,
             learning_rate = learning_rate
@@ -166,10 +163,8 @@ class TD3(DDPG):
             #####################################################################
 
             # Zero-grad for all critics before accumulation
-            for strategy in strategies:
-                strategy.critics.optimizer.zero_grad(set_to_none=True)
-
-            total_critic_loss = 0.0
+            self.zero_critic_group_gradients()
+            critic_losses_by_unit: dict[str, th.Tensor] = {}
 
             # Loop over all agents and accumulate critic loss
             for i, strategy in enumerate(strategies):
@@ -231,34 +226,23 @@ class TD3(DDPG):
 
                 # Store the critic loss for this unit ID
                 unit_params[step][strategy.unit_id]["critic_loss"] = critic_loss.item()
-                total_critic_loss += critic_loss
+                critic_losses_by_unit[strategy.unit_id] = critic_loss
 
-            # Single backward pass for all agents' critics
+            critic_losses_by_group = self.aggregate_critic_losses(critic_losses_by_unit)
+            total_critic_loss = th.stack(tuple(critic_losses_by_group.values())).sum()
             total_critic_loss.backward()
-
-            # Clip the gradients and step each critic optimizer
-            for strategy in strategies:
-                parameters = list(strategy.critics.parameters())
-
-                # Determine clipping statistics
-                max_grad_norm = max(
-                    (p.grad.norm() for p in parameters if p.grad is not None),
-                    default=th.tensor(0.0, device=self.device),
-                )
-
-                # Perform clipping
-                total_norm = th.nn.utils.clip_grad_norm_(
-                    parameters, max_norm=self.grad_clip_norm
-                )
-                strategy.critics.optimizer.step()
-
-                # Store clipping statistics
-                unit_params[step][strategy.unit_id]["critic_total_grad_norm"] = (
-                    total_norm
-                )
-                unit_params[step][strategy.unit_id]["critic_max_grad_norm"] = (
-                    max_grad_norm
-                )
+            critic_gradient_metrics = self.clip_and_step_critic_groups(
+                max_norm=self.grad_clip_norm,
+            )
+            for group_id, member_ids in self.critic_group_registry.groups.items():
+                group_metrics = critic_gradient_metrics[group_id]
+                for unit_id in member_ids:
+                    unit_params[step][unit_id]["critic_total_grad_norm"] = group_metrics[
+                        "critic_total_grad_norm"
+                    ]
+                    unit_params[step][unit_id]["critic_max_grad_norm"] = group_metrics[
+                        "critic_max_grad_norm"
+                    ]
 
             ######################################################################
             # ACTOR UPDATE (DELAYED): Accumulate losses for all agents in one pass
@@ -338,20 +322,7 @@ class TD3(DDPG):
                             "actor_max_grad_norm"
                         ] = group_metrics["actor_max_grad_norm"]
                 # Critics remain independent, so their source and target parameters are still collected per strategy.
-                all_critic_params = []
-                all_target_critic_params = []
-                for strategy in strategies:
-                    all_critic_params.extend(
-                        strategy.critics.parameters()
-                    )
-                    all_target_critic_params.extend(
-                        strategy.target_critics.parameters()
-                    )
-                polyak_update(
-                    all_critic_params,
-                    all_target_critic_params,
-                    self.learning_config.off_policy.tau,
-                )
+                self.soft_update_critic_targets(tau=self.learning_config.off_policy.tau)
                 # Actors and target actors are updated once per group.
                 self.soft_update_actor_targets(
                     tau=self.learning_config.off_policy.tau,

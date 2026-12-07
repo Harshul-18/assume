@@ -507,17 +507,19 @@ class ActorCriticAlgorithm(RLAlgorithm):
             >>> algorithm.save_critic_params('/path/to/critics/')
         """
         os.makedirs(directory, exist_ok=True)
-        for u_id, strategy in self.learning_role.rl_strats.items():
-            obj = {
-                "critic": strategy.critics.state_dict(),
-                "critic_optimizer": strategy.critics.optimizer.state_dict(),
+        manifest = self.build_critic_checkpoint_manifest()
+        for group_id, group_data in manifest["groups"].items():
+            critic = self.critics_by_group[group_id]
+            optimizer = self.critic_optimizers_by_group[group_id]
+            checkpoint = {
+                "critic": critic.state_dict(),
+                "critic_optimizer": optimizer.state_dict(),
             }
-            # Only save target critic if this algorithm uses target networks
             if self.uses_target_networks:
-                obj["critic_target"] = strategy.target_critics.state_dict()
-
-            path = f"{directory}/critic_{u_id}.pt"
-            th.save(obj, path)
+                checkpoint["critic_target"] = self.critic_targets_by_group[group_id].state_dict()
+            th.save(checkpoint, os.path.join(directory, group_data["checkpoint"]))
+        with open(os.path.join(directory, "sharing_manifest.json"), "w", encoding="utf-8") as manifest_file:
+            json.dump(manifest, manifest_file, indent=2, sort_keys=True)
 
         # record the exact order of u_ids and save it with critics to ensure that the same order is used when loading the parameters
         u_id_list = [str(u) for u in self.learning_role.rl_strats.keys()]
@@ -606,6 +608,11 @@ class ActorCriticAlgorithm(RLAlgorithm):
             >>> algorithm.load_critic_params('/path/to/saved/parameters/')
         """
         logger.info("Loading critic parameters...")
+        critics_directory = os.path.join(directory, "critics")
+        manifest_path = os.path.join(critics_directory, "sharing_manifest.json")
+        if os.path.isfile(manifest_path):
+            self._load_critic_group_manifest(critics_directory, manifest_path)
+            return
 
         if not os.path.exists(directory):
             logger.warning(
@@ -872,6 +879,7 @@ class ActorCriticAlgorithm(RLAlgorithm):
             # PARMETER-SHARING
             # component 3: group architecture
             self.index_existing_group_actors()
+            self.index_existing_group_critics()
 
     def check_strategy_dimensions(self) -> None:
         """Validate learning strategy dimensions.
@@ -996,51 +1004,37 @@ class ActorCriticAlgorithm(RLAlgorithm):
                     strategy.actor_target = actor_target
 
     def create_critics(self) -> None:
-        """Create critic networks for all learning strategies.
+        """Create one critic, target critic, and optimizer per critic group.
 
-        Initializes critic networks and their corresponding target networks for
-        each registered agent strategy. Critics evaluate state-action pairs.
-
-        Note:
-            All strategies must have the same observation dimension due to the
-            centralized critic architecture. Units with different observation
-            dimensions require separate learning roles with different critics.
-
-        Example:
-            >>> algorithm.create_critics()
-            >>> # Creates critics and target_critics for each strategy
+        Independent critic mode still builds one network per unit. Grouped modes
+        assign the same critic object to every member of a group.
         """
-        n_agents = len(self.learning_role.rl_strats)
+        self.critics_by_group: dict[str, th.nn.Module] = {}
+        self.critic_targets_by_group: dict[str, th.nn.Module] = {}
+        self.critic_optimizers_by_group: dict[str, th.optim.Optimizer] = {}
 
-        for strategy in self.learning_role.rl_strats.values():
-            strategy.critics = self.critic_architecture_class(
-                n_agents=n_agents,
-                obs_dim=self.obs_dim,
-                act_dim=self.act_dim,
-                unique_obs_dim=self.unique_obs_dim,
-                float_type=self.float_type,
-                hidden_sizes=self.learning_config.critic_hidden_sizes,
-            ).to(self.device)
-
-            if self.uses_target_networks:
-                strategy.target_critics = self.critic_architecture_class(
-                    n_agents=n_agents,
-                    obs_dim=self.obs_dim,
-                    act_dim=self.act_dim,
-                    unique_obs_dim=self.unique_obs_dim,
-                    float_type=self.float_type,
-                    hidden_sizes=self.learning_config.critic_hidden_sizes,
-                ).to(self.device)
-
-                strategy.target_critics.load_state_dict(strategy.critics.state_dict())
-                strategy.target_critics.train(mode=False)
-
-            strategy.critics.optimizer = AdamW(
-                strategy.critics.parameters(),
-                lr=self.learning_role.calc_lr_from_progress(
-                    1
-                ),  # 1 = 100% of simulation remaining, uses learning_rate from config as starting point
+        for group_id, member_ids in self.critic_group_registry.groups.items():
+            representative = self.learning_role.rl_strats[member_ids[0]]
+            critic = self.create_critic_network(representative)
+            optimizer = AdamW(
+                critic.parameters(),
+                lr=self.learning_role.calc_lr_from_progress(1),
             )
+            critic.optimizer = optimizer
+            self.critics_by_group[group_id] = critic
+            self.critic_optimizers_by_group[group_id] = optimizer
+            critic_target = None
+            if self.uses_target_networks:
+                critic_target = self.create_critic_network(representative)
+                critic_target.load_state_dict(critic.state_dict())
+                critic_target.train(mode=False)
+                self.critic_targets_by_group[group_id] = critic_target
+
+            for unit_id in member_ids:
+                strategy = self.learning_role.rl_strats[unit_id]
+                strategy.critics = critic
+                if self.uses_target_networks:
+                    strategy.target_critics = critic_target
 
     def extract_policy(self) -> dict:
         """Extract all policy networks.
@@ -1117,6 +1111,18 @@ class ActorCriticAlgorithm(RLAlgorithm):
             num_timeseries_obs_dim = strategy.num_timeseries_obs_dim
         ).to(self.device)
 
+    def create_critic_network(self, strategy: LearningStrategy) -> th.nn.Module:
+        """Construct one critic network for a critic-sharing group."""
+        n_agents = len(self.learning_role.rl_strats)
+        return self.critic_architecture_class(
+            n_agents=n_agents,
+            obs_dim=self.obs_dim,
+            act_dim=self.act_dim,
+            unique_obs_dim=self.unique_obs_dim,
+            float_type=self.float_type,
+            hidden_sizes=self.learning_config.critic_hidden_sizes,
+        ).to(self.device)
+
     # PARMETER-SHARING
     # component 3: group architecture
     def index_existing_group_actors(self) -> None:
@@ -1147,18 +1153,36 @@ class ActorCriticAlgorithm(RLAlgorithm):
                         )
                 self.actor_targets_by_group[group_id] = target
 
-    # PARAMETER-SHARING
-    # component 4: loss aggregation
-    def aggregate_actor_losses(
-        self,
-        losses_by_unit
-    ):
+    def index_existing_group_critics(self) -> None:
+        """Index critic objects that were already assigned to strategies."""
+        self.critics_by_group = {}
+        self.critic_targets_by_group = {}
+        self.critic_optimizers_by_group = {}
+        for group_id, member_ids in self.critic_group_registry.groups.items():
+            first = self.learning_role.rl_strats[member_ids[0]]
+            critic = first.critics
+            for unit_id in member_ids[1:]:
+                member = self.learning_role.rl_strats[unit_id].critics
+                if member is not critic:
+                    raise ValueError(
+                        f"Critic group '{group_id}' did not preserve shared object identity."
+                    )
+            self.critics_by_group[group_id] = critic
+            self.critic_optimizers_by_group[group_id] = critic.optimizer
+            if self.uses_target_networks:
+                target = first.target_critics
+                for unit_id in member_ids[1:]:
+                    member_target = self.learning_role.rl_strats[unit_id].target_critics
+                    if member_target is not target:
+                        raise ValueError(
+                            f"Critic target group '{group_id}' did not preserve shared object identity."
+                        )
+                self.critic_targets_by_group[group_id] = target
+
+    def _aggregate_group_losses(self, registry, losses_by_unit):
         group_losses = {}
-        for group_id, member_ids in self.actor_group_registry.groups.items():
-            member_losses = [
-                losses_by_unit[unit_id] for unit_id in member_ids
-            ]
-            stacked_losses = th.stack(member_losses)
+        for group_id, member_ids in registry.groups.items():
+            stacked_losses = th.stack([losses_by_unit[unit_id] for unit_id in member_ids])
             method = self.learning_config.parameter_sharing.loss_aggregation
             if method == "mean":
                 group_losses[group_id] = stacked_losses.mean()
@@ -1172,8 +1196,20 @@ class ActorCriticAlgorithm(RLAlgorithm):
 
     # PARAMETER-SHARING
     # component 4: loss aggregation
+    def aggregate_actor_losses(self, losses_by_unit):
+        return self._aggregate_group_losses(self.actor_group_registry, losses_by_unit)
+
+    def aggregate_critic_losses(self, losses_by_unit):
+        return self._aggregate_group_losses(self.critic_group_registry, losses_by_unit)
+
+    # PARAMETER-SHARING
+    # component 4: loss aggregation
     def zero_actor_group_gradients(self):
         for optimizer in self.actor_optimizers_by_group.values():
+            optimizer.zero_grad(set_to_none=True)
+
+    def zero_critic_group_gradients(self):
+        for optimizer in self.critic_optimizers_by_group.values():
             optimizer.zero_grad(set_to_none=True)
 
     # PARAMETER-SHARING
@@ -1212,6 +1248,28 @@ class ActorCriticAlgorithm(RLAlgorithm):
             }
         return gradient_metrics
 
+    def clip_and_step_critic_groups(self, max_norm: float) -> dict[str, dict[str, float]]:
+        """Clip gradients and step every unique critic-group optimizer once."""
+        gradient_metrics: dict[str, dict[str, float]] = {}
+        for group_id, critic in self.critics_by_group.items():
+            parameters_with_grad = [
+                parameter for parameter in critic.parameters() if parameter.grad is not None
+            ]
+            if not parameters_with_grad:
+                raise RuntimeError(
+                    f"Critic group '{group_id}' has no gradients. Make sure its member losses were included before backward()."
+                )
+            max_grad_norm = max(
+                parameter.grad.detach().norm().item() for parameter in parameters_with_grad
+            )
+            total_grad_norm = th.nn.utils.clip_grad_norm_(parameters_with_grad, max_norm=max_norm)
+            self.critic_optimizers_by_group[group_id].step()
+            gradient_metrics[group_id] = {
+                "critic_total_grad_norm": float(total_grad_norm.item()),
+                "critic_max_grad_norm": float(max_grad_norm),
+            }
+        return gradient_metrics
+
     # PARAMETER-SHARING
     # component 4: loss aggregation
     def soft_update_actor_targets(
@@ -1240,6 +1298,58 @@ class ActorCriticAlgorithm(RLAlgorithm):
                 target_actor.parameters(),
                 tau
             )
+
+    def soft_update_critic_targets(self, tau: float) -> None:
+        """Update every unique target critic exactly once."""
+        if not self.uses_target_networks:
+            return
+        if not 0.0 <= tau <= 1.0:
+            raise ValueError(f"Polyak coefficient tau must be between 0 and 1, got {tau}.")
+        for group_id, critic in self.critics_by_group.items():
+            polyak_update(
+                critic.parameters(),
+                self.critic_targets_by_group[group_id].parameters(),
+                tau,
+            )
+
+    def build_critic_checkpoint_manifest(self) -> dict:
+        groups = {}
+        for index, (group_id, member_ids) in enumerate(self.critic_group_registry.groups.items()):
+            groups[group_id] = {
+                "members": list(member_ids),
+                "checkpoint": f"critic_group_{index}.pt",
+            }
+        config = self.learning_config.parameter_sharing
+        return {
+            "schema_version": 1,
+            "algorithm": self.learning_config.algorithm,
+            "critic_mode": config.critic_mode,
+            "loss_aggregation": config.loss_aggregation,
+            "uses_target_networks": self.uses_target_networks,
+            "unit_to_critic_group": dict(self.critic_group_registry.unit_to_group),
+            "groups": groups,
+        }
+
+    def _load_critic_group_manifest(self, critics_directory: str, manifest_path: str) -> None:
+        with open(manifest_path, encoding="utf-8") as manifest_file:
+            manifest = json.load(manifest_file)
+        saved_mapping = manifest.get("unit_to_critic_group", {})
+        current_mapping = dict(self.critic_group_registry.unit_to_group)
+        if saved_mapping != current_mapping:
+            raise ValueError("Critic-sharing mapping does not match checkpoint.")
+        for group_id in self.critic_group_registry.groups:
+            checkpoint_filename = manifest["groups"][group_id]["checkpoint"]
+            checkpoint_path = os.path.join(critics_directory, checkpoint_filename)
+            critic_params = self.load_obj(directory=checkpoint_path)
+            critic = self.critics_by_group[group_id]
+            critic.load_state_dict(critic_params["critic"])
+            self.critic_optimizers_by_group[group_id].load_state_dict(
+                critic_params["critic_optimizer"]
+            )
+            if self.uses_target_networks:
+                self.critic_targets_by_group[group_id].load_state_dict(
+                    critic_params["critic_target"]
+                )
 
     # PARAMETER-SHARING
     # component 5: group-aware checkpointing

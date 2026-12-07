@@ -382,23 +382,17 @@ class PPO(ActorCriticAlgorithm):
             >>> ppo.create_critics()
             >>> # Creates critic networks and optimizers for each strategy
         """
-        n_agents = len(self.learning_role.rl_strats)
+        super().create_critics()
 
-        for strategy in self.learning_role.rl_strats.values():
-            # Create value network
-            strategy.critics = CriticPPO(
-                n_agents=n_agents,
-                obs_dim=self.obs_dim,
-                unique_obs_dim=self.unique_obs_dim,
-                float_type=self.float_type,
-                hidden_sizes=self.learning_config.critic_hidden_sizes,
-            ).to(self.device)
-
-            # Create optimizer
-            strategy.critics.optimizer = AdamW(
-                strategy.critics.parameters(),
-                lr=self.learning_role.calc_lr_from_progress(1),
-            )
+    def create_critic_network(self, strategy: LearningStrategy) -> th.nn.Module:
+        """Construct one MAPPO value network for a critic-sharing group."""
+        return CriticPPO(
+            n_agents=len(self.learning_role.rl_strats),
+            obs_dim=self.obs_dim,
+            unique_obs_dim=self.unique_obs_dim,
+            float_type=self.float_type,
+            hidden_sizes=self.learning_config.critic_hidden_sizes,
+        ).to(self.device)
 
     def extract_policy(self) -> dict:
         """Extract all actor and critic networks into a dictionary.
@@ -496,10 +490,7 @@ class PPO(ActorCriticAlgorithm):
 
         # PARAMETER-SHARING
         # component 4: loss aggregation
-        critic_optimizers = [
-            strategy.critics.optimizer
-            for strategy in strategies
-        ]
+        critic_optimizers = list(self.critic_optimizers_by_group.values())
         self.update_learning_rate(
             critic_optimizers,
             learning_rate=learning_rate,
@@ -589,11 +580,7 @@ class PPO(ActorCriticAlgorithm):
                 # clear each unique shared actor optimizer once.
                 # Clear each unique shared actor optimizer once.
                 self.zero_actor_group_gradients()
-                # Critics remain independent.
-                for strategy in strategies:
-                    strategy.critics.optimizer.zero_grad(
-                        set_to_none=True
-                    )
+                self.zero_critic_group_gradients()
                 actor_losses_by_unit: dict[str, th.Tensor] = {}
                 critic_losses_by_unit: dict[str, th.Tensor] = {}
                 policy_loss_values: dict[str, float] = {}
@@ -679,9 +666,11 @@ class PPO(ActorCriticAlgorithm):
                 total_actor_loss = th.stack(
                     tuple(actor_losses_by_group.values())
                 ).sum()
-                # Critics are independent, so their value losses are summed.
+                critic_losses_by_group = self.aggregate_critic_losses(
+                    critic_losses_by_unit
+                )
                 total_critic_loss = th.stack(
-                    tuple(critic_losses_by_unit.values())
+                    tuple(critic_losses_by_group.values())
                 ).sum()
                 # The value coefficient applies only to critic losses.
                 total_loss = (
@@ -693,42 +682,9 @@ class PPO(ActorCriticAlgorithm):
                 actor_gradient_metrics = self.clip_and_step_actor_groups(
                     max_norm=self.max_grad_norm,
                 )
-                critic_gradient_metrics: dict[
-                    str,
-                    dict[str, float],
-                ] = {}
-                for strategy in strategies:
-                    unit_id = strategy.unit_id
-                    critic = strategy.critics
-                    critic_parameters = [
-                        parameter
-                        for parameter in critic.parameters()
-                        if parameter.grad is not None
-                    ]
-                    if not critic_parameters:
-                        raise RuntimeError(
-                            f"Critic for unit '{unit_id}' has no gradients."
-                        )
-                    critic_max_grad_norm = max(
-                        parameter.grad.detach().norm().item()
-                        for parameter in critic_parameters
-                    )
-                    critic_total_grad_norm = (
-                        th.nn.utils.clip_grad_norm_(
-                            critic_parameters,
-                            max_norm=self.max_grad_norm,
-                        )
-                    )
-                    # Every critic is independent and is stepped once.
-                    critic.optimizer.step()
-                    critic_gradient_metrics[unit_id] = {
-                        "critic_total_grad_norm": float(
-                            critic_total_grad_norm.item()
-                        ),
-                        "critic_max_grad_norm": float(
-                            critic_max_grad_norm
-                        ),
-                    }
+                critic_gradient_metrics = self.clip_and_step_critic_groups(
+                    max_norm=self.max_grad_norm,
+                )
                 # One logging entry represents one complete PPO minibatch update.
                 current_step_params = create_step_entry()
                 for strategy in strategies:
@@ -737,7 +693,8 @@ class PPO(ActorCriticAlgorithm):
                         unit_id
                     )
                     actor_metrics = actor_gradient_metrics[group_id]
-                    critic_metrics = critic_gradient_metrics[unit_id]
+                    critic_group_id = self.critic_group_registry.group_for(unit_id)
+                    critic_metrics = critic_gradient_metrics[critic_group_id]
                     current_step_params[unit_id]["actor_loss"] = (
                         policy_loss_values[unit_id]
                     )
